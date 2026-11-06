@@ -194,7 +194,7 @@ class TestRemoveNotes:
         self._setup(mw_mock, nids, deck_hash="target_hash")
         mock_hash.return_value = ("target_hash", None)
         mock_guids.return_value = ["guid_101", "guid_102"]
-        mock_commit.return_value = (11, "remove these")
+        mock_commit.return_value = (11, "remove these", False)
         mock_ask.return_value = False  # do not delete locally
 
         with rmock.Mocker() as m:
@@ -254,7 +254,7 @@ class TestRemoveNotes:
         self._setup(mw_mock, [101, 102], deck_hash="ignored")
         # First note maps to deck_a, second note maps to deck_b → mismatch
         mock_hash.side_effect = [("deck_a", None), ("deck_b", None)]
-        mock_commit.return_value = (11, "x")
+        mock_commit.return_value = (11, "x", False)
         mock_ask.return_value = False
 
         with rmock.Mocker() as m:
@@ -316,3 +316,28 @@ class TestShortcutConfigHelpers:
         self._configure(mw_mock, {"shortcut_update_decks": "not-a-shortcut"})
         monkeypatch.setattr(hooks, "QKeySequence", _fake_qkeysequence(empty=True))
         assert _shortcut_display("update_decks") == ""
+
+
+class TestMakeNewCard:
+    def _run(self, mw_mock, checked):
+        window = MagicMock()
+        window.ankicollab_suggest_checkbox.isChecked.return_value = checked
+        mw_mock.add_cards_dialog = window
+        note = SimpleNamespace(id=5)
+        with (
+            patch("hooks.auth_manager") as auth,
+            patch("hooks.suggest_notes") as suggest,
+        ):
+            auth.is_logged_in.return_value = True
+            hooks.make_new_card(note)
+        return window, suggest
+
+    def test_a_ticked_add_window_suggests_and_is_told_which_window(self, mw_mock):
+        window, suggest = self._run(mw_mock, checked=True)
+
+        suggest.assert_called_once_with([5], 6, add_cards_window=window)
+
+    def test_an_unticked_add_window_suggests_nothing(self, mw_mock):
+        _window, suggest = self._run(mw_mock, checked=False)
+
+        suggest.assert_not_called()

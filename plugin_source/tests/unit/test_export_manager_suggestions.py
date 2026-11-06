@@ -130,7 +130,7 @@ class TestSubmitDeckOpGuards:
     def test_an_expired_login_with_auto_approve_is_rejected(self, mw_mock):
         with _enter(_submit_env(token=None, force=True)):
             with pytest.raises(ValueError):
-                _submit_deck_op(_deck(mw_mock), 1, 5, "c", [], {})
+                _submit_deck_op(_deck(mw_mock), 1, 5, "c", [], {}, auto_approve=True)
 
     def test_media_cannot_be_submitted_without_a_login(self, mw_mock):
         with _enter(_submit_env(token=None, force=False)):
@@ -142,14 +142,10 @@ class TestSubmitDeckOpGuards:
             with pytest.raises(ValueError):
                 _submit_deck_op(_deck(mw_mock), 1, None, "c", [], {})
 
-    def test_a_maintainer_overwrite_does_not_need_a_rationale(self, mw_mock):
-        with (
-            _enter(_submit_env(token="tok", force=True)),
-            patch("api_client.api_client.post_gzip", return_value=_resp()) as post,
-        ):
-            _submit_deck_op(_deck(mw_mock), 1, None, "c", [], {})
-
-        assert post.call_args.args[1]["rationale"] == 10
+    def test_auto_approve_still_needs_a_rationale(self, mw_mock):
+        with _enter(_submit_env(token="tok")):
+            with pytest.raises(ValueError):
+                _submit_deck_op(_deck(mw_mock), 1, None, "c", [], {}, auto_approve=True)
 
 
 class TestSubmitDeckOpRequest:
@@ -496,7 +492,7 @@ class TestSuggestNotesPreparation:
         _query_op, timer, prepared, editor = self._run(mw_mock, invoke_success=True)
 
         assert timer.singleShot.call_args.args[0] == 0
-        prepared.assert_called_once_with("prepare-result", 7, "hash", 5, editor)
+        prepared.assert_called_once_with("prepare-result", 7, "hash", 5, editor, None)
 
     def test_a_connection_error_is_reported(self, mw_mock):
         query_op, _timer, _prepared, _editor = self._run(mw_mock)
@@ -619,7 +615,7 @@ class TestOnSuggestDeckPrepared:
                 "export_manager.get_maintainer_data", return_value=("tok", False)
             ) as maintainer,
             patch(
-                "export_manager.get_commit_info", return_value=(7, "my reason")
+                "export_manager.get_commit_info", return_value=(7, "my reason", False)
             ) as commit_info,
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._on_suggest_media_optimized") as optimized,
@@ -629,42 +625,97 @@ class TestOnSuggestDeckPrepared:
 
         assert maintainer.call_args.args == ("hash",)
         assert commit_info.call_args.args[0] == 5
-        optimized.assert_called_once_with("opt", "deck", ["m"], 7, 7, "my reason", "ED")
+        optimized.assert_called_once_with(
+            "opt", "deck", ["m"], 7, 7, "my reason", "ED", False
+        )
 
         op_obj = query_op.return_value
         op_obj.with_progress.assert_called_once()
         op_obj.run_in_background.assert_called_once()
 
-    def test_a_new_card_skips_the_dialog_and_the_progress_bar(self, mw_mock):
+    def test_a_new_card_opens_the_dialog_without_a_progress_bar(self, mw_mock):
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", False)),
-            patch("export_manager.get_commit_info") as commit_info,
+            patch(
+                "export_manager.get_commit_info", return_value=(6, "", False)
+            ) as commit_info,
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._on_suggest_media_optimized") as optimized,
         ):
             _on_suggest_deck_prepared(("deck", []), 7, "hash", 6, None)
             query_op.call_args.kwargs["success"]("opt")
 
-        commit_info.assert_not_called()
-        optimized.assert_called_once_with("opt", "deck", [], 7, 6, "", None)
+        assert commit_info.call_args.args[0] == 6
+        optimized.assert_called_once_with("opt", "deck", [], 7, 6, "", None, False)
         op_obj = query_op.return_value
         op_obj.with_progress.assert_not_called()
         op_obj.run_in_background.assert_called_once()
 
-    def test_a_maintainer_overwrite_forces_the_other_rationale(self, mw_mock):
+    def test_the_decks_setting_only_pre_fills_the_checkbox(self, mw_mock):
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", True)),
-            patch("export_manager.get_commit_info") as commit_info,
+            patch(
+                "export_manager.get_commit_info", return_value=(5, "why", False)
+            ) as commit_info,
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._on_suggest_media_optimized") as optimized,
         ):
             _on_suggest_deck_prepared(("deck", []), 7, "hash", 5, None)
             query_op.call_args.kwargs["success"]("opt")
 
-        commit_info.assert_not_called()
-        optimized.assert_called_once_with("opt", "deck", [], 7, 10, "", None)
+        assert commit_info.call_args.kwargs["auto_approve"] is True
+        optimized.assert_called_once_with("opt", "deck", [], 7, 5, "why", None, False)
+
+    def test_ticking_the_checkbox_auto_approves_this_suggestion(self, mw_mock):
+        with (
+            patch("export_manager.is_collection_available", return_value=True),
+            patch("export_manager.get_maintainer_data", return_value=("tok", False)),
+            patch("export_manager.get_commit_info", return_value=(5, "why", True)),
+            patch("export_manager.QueryOp") as query_op,
+            patch("export_manager._on_suggest_media_optimized") as optimized,
+        ):
+            _on_suggest_deck_prepared(("deck", []), 7, "hash", 5, None)
+            query_op.call_args.kwargs["success"]("opt")
+
+        optimized.assert_called_once_with("opt", "deck", [], 7, 5, "why", None, True)
+
+    @pytest.mark.parametrize(
+        "dialog_result",
+        [(6, "", False), (None, None, False)],
+        ids=["sent", "cancelled"],
+    )
+    def test_the_add_window_gets_the_cursor_back(self, mw_mock, dialog_result):
+        window = MagicMock()
+        with (
+            patch("export_manager.is_collection_available", return_value=True),
+            patch("export_manager.get_maintainer_data", return_value=("tok", False)),
+            patch(
+                "export_manager.get_commit_info", return_value=dialog_result
+            ) as commit_info,
+            patch("export_manager.QueryOp"),
+            patch("export_manager.aqt.utils.tooltip"),
+        ):
+            _on_suggest_deck_prepared(("deck", []), 7, "hash", 6, None, window)
+
+        assert commit_info.call_args.kwargs["parent"] is window
+        window.activateWindow.assert_called_once()
+        window.editor.web.setFocus.assert_called_once()
+        window.editor.web.eval.assert_called_once_with("focusField(0);")
+
+    def test_a_closed_add_window_does_not_stop_the_suggestion(self, mw_mock):
+        window = MagicMock()
+        window.activateWindow.side_effect = RuntimeError("wrapped C/C++ object deleted")
+        with (
+            patch("export_manager.is_collection_available", return_value=True),
+            patch("export_manager.get_maintainer_data", return_value=("tok", False)),
+            patch("export_manager.get_commit_info", return_value=(6, "", False)),
+            patch("export_manager.QueryOp") as query_op,
+        ):
+            _on_suggest_deck_prepared(("deck", []), 7, "hash", 6, None, window)
+
+        query_op.return_value.run_in_background.assert_called_once()
 
     def test_a_connection_error_is_reported(self, mw_mock):
         with (
@@ -697,7 +748,9 @@ class TestOnSuggestDeckPrepared:
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", False)),
-            patch("export_manager.get_commit_info", return_value=(5, "rationale")),
+            patch(
+                "export_manager.get_commit_info", return_value=(5, "rationale", False)
+            ),
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._sync_optimize_media_and_update_refs") as optimize,
         ):
@@ -706,6 +759,40 @@ class TestOnSuggestDeckPrepared:
             query_op.call_args.kwargs["op"](None)
 
         optimize.assert_called_once_with(media_files)
+
+
+class TestCommitDialogCheckbox:
+    def _run(self, **kwargs):
+        with (
+            patch("export_manager.QDialog") as dialog,
+            patch("export_manager.QCheckBox") as checkbox,
+            patch("export_manager.QListWidget") as list_widget,
+            patch("export_manager.QTextEdit") as text_edit,
+            patch("export_manager.QVBoxLayout"),
+            patch("export_manager.QHBoxLayout"),
+            patch("export_manager.QLabel"),
+            patch("export_manager.QPushButton"),
+            patch("export_manager.QShortcut"),
+        ):
+            dialog.return_value.exec.return_value = dialog.DialogCode.Accepted
+            list_widget.return_value.row.return_value = 4
+            text_edit.return_value.toPlainText.return_value = " why "
+            checkbox.return_value.isChecked.return_value = True
+            result = export_manager.get_commit_info(5, parent=MagicMock(), **kwargs)
+        return result, checkbox
+
+    def test_no_checkbox_unless_asked_for(self):
+        result, checkbox = self._run()
+
+        checkbox.assert_not_called()
+        assert result == (5, "why", False)
+
+    @pytest.mark.parametrize("default", [True, False])
+    def test_the_checkbox_starts_from_the_decks_setting(self, default):
+        result, checkbox = self._run(auto_approve=default)
+
+        checkbox.return_value.setChecked.assert_called_once_with(default)
+        assert result == (5, "why", True)
 
 
 # ──────────────────────────────────────────────────────────────────────

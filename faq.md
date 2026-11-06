@@ -179,6 +179,13 @@ Subscribers then receive the new file and the updated notetype (which now import
 </details>
 
 <details close>
+<summary><b>How do I auto-approve my own changes?</b></summary>
+When you suggest a change or a new note, tick <b>Approve automatically (maintainers only)</b> in the dialog and it skips review. This applies to that suggestion only, so you can auto-approve small fixes and still send bigger changes through review.<br><br>
+To have the box ticked by default for a deck, go to <code>AnkiCollab → Settings</code> and tick the deck under <b>Auto-approve changes (maintainers only)</b>. You can still untick it in the dialog for any one suggestion.<br><br>
+This only works on decks you maintain. On any other deck the box has no effect, and your suggestion goes to the deck's maintainers for review as usual.
+</details>
+
+<details close>
 <summary><b>How do I add my friends as maintainers for my deck on AnkiCollab?</b></summary>
 Here's how it works:
 

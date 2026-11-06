@@ -288,7 +288,25 @@ class TestSubmitDeckOp:
             result = _submit_deck_op(deck, 1, 5, "commit", [], {})
         assert result is None
 
-    def test_force_overwrite_sets_other_rationale(self, mw_mock):
+    def test_auto_approve_keeps_the_chosen_rationale_and_details(self, mw_mock):
+        """A non-maintainer's tick is ignored by the server, so their suggestion
+        goes to review and must still say why it was made."""
+        deck = self._setup(mw_mock)
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = MagicMock()
+        with (
+            _enter(self._patch_helpers(token="tok")),
+            patch("api_client.api_client.post_gzip", return_value=resp) as mock_post,
+        ):
+            _submit_deck_op(deck, 1, 5, "commit", [], {}, auto_approve=True)
+        payload = mock_post.call_args.args[1]
+        assert payload["force_overwrite"] is True
+        assert payload["rationale"] == 5
+        assert payload["commit_text"] == "commit"
+
+    def test_the_stored_setting_alone_does_not_auto_approve(self, mw_mock):
+        """Unticking the box in the dialog must win over the deck's setting."""
         deck = self._setup(mw_mock)
         resp = MagicMock()
         resp.status_code = 200
@@ -297,10 +315,8 @@ class TestSubmitDeckOp:
             _enter(self._patch_helpers(token="tok", force=True)),
             patch("api_client.api_client.post_gzip", return_value=resp) as mock_post,
         ):
-            _submit_deck_op(deck, 1, 5, "commit", [], {})
-        payload = mock_post.call_args.args[1]
-        assert payload["rationale"] == 10
-        assert payload["commit_text"] == ""
+            _submit_deck_op(deck, 1, 5, "commit", [], {}, auto_approve=False)
+        assert mock_post.call_args.args[1]["force_overwrite"] is False
 
     def test_missing_deck_hash_raises(self, mw_mock):
         deck = self._setup(mw_mock)

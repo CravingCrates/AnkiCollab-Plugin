@@ -275,7 +275,7 @@ class TestRequestRemoval:
             patch("hooks.auth_manager.is_logged_in", return_value=True),
             patch("hooks.get_deck_hash_from_card", return_value=("target_hash", None)),
             patch("hooks.get_guids_from_noteids", return_value=["g1"]),
-            patch("hooks.get_commit_info", return_value=(11, "removing")),
+            patch("hooks.get_commit_info", return_value=(11, "removing", False)),
             patch("hooks.askUser", return_value=False),
         ):
             yield

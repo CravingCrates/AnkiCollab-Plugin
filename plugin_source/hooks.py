@@ -139,7 +139,7 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
         )
         return
 
-    rationale, commit_text = get_commit_info(11, parent=window)
+    rationale, commit_text, _ = get_commit_info(11, parent=window)
     if rationale is None:
         return  # User cancelled
 
@@ -859,7 +859,8 @@ def make_new_card(note: NoteId):
     )
 
     if checkbox and checkbox.isChecked():
-        suggest_notes([note.id], 6)  # type: ignore # New card rationale
+        # New card rationale
+        suggest_notes([note.id], 6, add_cards_window=add_cards_window)  # type: ignore
 
 
 def request_update(silent) -> None:

@@ -629,61 +629,98 @@ class TestActivation:
 
 
 class TestAutoApprove:
-    """The maintainer preference lives with the settings, not the credentials."""
+    """The maintainer preference is per deck, and lives with the settings rather
+    than the credentials."""
+
+    def _activate(self, tmp_path):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        config_manager.activate_for_tests("Medicine")
 
     def test_defaults_to_false(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
-        assert config_manager.get_auto_approve() is False
+        self._activate(tmp_path)
+        assert config_manager.get_auto_approve("deck1") is False
 
-    def test_reads_from_the_settings_section(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
-        config_manager.write_config({"settings": {"auto_approve": True}})
-
-        assert config_manager.get_auto_approve() is True
-        stored = config_manager._read_json(
-            config_manager.profile_dir("Medicine") / "config.json"
+    def test_reads_from_the_decks_entry(self, tmp_path):
+        self._activate(tmp_path)
+        config_manager.write_config(
+            {"deck1": {"auto_approve": True}, "deck2": {"auto_approve": False}}
         )
-        assert stored["settings"]["auto_approve"] is True
+
+        assert config_manager.get_auto_approve("deck1") is True
+        assert config_manager.get_auto_approve("deck2") is False
+        assert config_manager.get_auto_approve("not-subscribed") is False
 
     def test_is_not_read_from_auth(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
+        self._activate(tmp_path)
+        config_manager.write_config({"deck1": {}})
         config_manager.write_auth({"token": "t", "auto_approve": True})
 
-        assert config_manager.get_auto_approve() is False
+        assert config_manager.get_auto_approve("deck1") is False
 
     def test_activation_moves_the_value_out_of_auth(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
+        self._activate(tmp_path)
+        config_manager.write_config({"deck1": {}})
         config_manager.write_auth({"token": "t", "auto_approve": True})
 
         config_manager.activate_for_tests("Medicine")
 
-        assert config_manager.get_auto_approve() is True
+        assert config_manager.get_auto_approve("deck1") is True
         assert config_manager.get_auth() == {"token": "t"}
 
     def test_a_value_already_in_config_wins(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
-        config_manager.write_config({"settings": {"auto_approve": False}})
+        self._activate(tmp_path)
+        config_manager.write_config({"settings": {"auto_approve": False}, "deck1": {}})
         config_manager.write_auth({"token": "t", "auto_approve": True})
 
         config_manager.activate_for_tests("Medicine")
 
-        assert config_manager.get_auto_approve() is False
+        assert config_manager.get_auto_approve("deck1") is False
         assert "auto_approve" not in config_manager.get_auth()
 
     def test_clearing_the_credentials_keeps_the_setting(self, tmp_path):
         """A failed refresh clears auth; the preference must survive it."""
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
-        config_manager.write_config({"settings": {"auto_approve": True}})
+        self._activate(tmp_path)
+        config_manager.write_config({"deck1": {"auto_approve": True}})
 
         config_manager.write_auth({})  # what get_token() does on refresh failure
 
-        assert config_manager.get_auto_approve() is True
+        assert config_manager.get_auto_approve("deck1") is True
+
+    def test_the_old_global_setting_is_copied_to_every_subscribed_deck(self, tmp_path):
+        self._activate(tmp_path)
+        config_manager.write_config(
+            {"settings": {"auto_approve": True}, "deck1": {}, "deck2": {"x": 1}}
+        )
+
+        config_manager.activate_for_tests("Medicine")
+
+        stored = config_manager.get_stored_config()
+        assert "auto_approve" not in stored["settings"]
+        assert stored["deck1"]["auto_approve"] is True
+        assert stored["deck2"] == {"x": 1, "auto_approve": True}
+
+    def test_the_old_global_setting_being_off_changes_no_deck(self, tmp_path):
+        self._activate(tmp_path)
+        config_manager.write_config({"settings": {"auto_approve": False}, "deck1": {}})
+
+        config_manager.activate_for_tests("Medicine")
+
+        stored = config_manager.get_stored_config()
+        assert "auto_approve" not in stored["settings"]
+        assert stored["deck1"] == {}
+
+    def test_a_deck_subscribed_after_the_migration_starts_off(self, tmp_path):
+        self._activate(tmp_path)
+        config_manager.write_config({"settings": {"auto_approve": True}, "deck1": {}})
+        config_manager.activate_for_tests("Medicine")
+
+        stored = config_manager.get_stored_config()
+        stored["deck2"] = {}
+        config_manager.write_config(stored)
+        config_manager.activate_for_tests("Medicine")
+
+        assert config_manager.get_auto_approve("deck1") is True
+        assert config_manager.get_auto_approve("deck2") is False
 
     def test_migration_is_best_effort_when_files_cannot_be_written(
         self, tmp_path, monkeypatch

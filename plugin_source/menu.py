@@ -1198,13 +1198,6 @@ def show_global_settings_dialog(parent_dialog):
         "Don't delete empty subdecks after sync - useful for custom organization"
     )
 
-    auto_approve_cb = QCheckBox("Auto-approve changes (maintainer only)")
-    auto_approve_cb.setStyleSheet(checkbox_style)
-    auto_approve_cb.setChecked(bool(settings.get("auto_approve", False)))
-    auto_approve_cb.setToolTip(
-        "Automatically approve outgoing changes for your decks. Only works if you are a maintainer."
-    )
-
     error_reporting_cb = QCheckBox("Send error reports (recommended)")
     error_reporting_cb.setStyleSheet(checkbox_style)
     error_reporting_cb.setChecked(bool(settings.get("error_reporting_enabled", False)))
@@ -1225,12 +1218,39 @@ def show_global_settings_dialog(parent_dialog):
     global_layout.addWidget(suspend_new_cards_cb)
     global_layout.addWidget(move_cards_cb)
     global_layout.addWidget(keep_empty_subdecks_cb)
-    global_layout.addWidget(auto_approve_cb)
     global_layout.addWidget(remember_suggest_state_cb)
 
     # Add to group
     global_layout.addWidget(error_reporting_cb)
     layout.addWidget(global_group)
+
+    # Auto-approve section
+    auto_approve_checkboxes = {}
+    subscribed_decks = [
+        (deck_hash, details)
+        for deck_hash, details in strings_data.items()
+        if deck_hash not in ("settings", "auth") and isinstance(details, dict)
+    ]
+    if subscribed_decks:
+        auto_approve_group = QGroupBox("Auto-approve changes (maintainers only)")
+        auto_approve_group.setStyleSheet(get_groupbox_style())
+        auto_approve_group.setToolTip(
+            "Ticks 'Approve automatically' by default when you suggest changes to "
+            "this deck. Only works if you are a maintainer of the deck."
+        )
+        auto_approve_layout = QVBoxLayout(auto_approve_group)
+        for deck_hash, details in subscribed_decks:
+            deck_name = (
+                mw.col.decks.name_if_exists(details.get("deckId", 0))
+                if mw.col
+                else None
+            )
+            checkbox = QCheckBox(deck_name or deck_hash)
+            checkbox.setStyleSheet(checkbox_style)
+            checkbox.setChecked(bool(details.get("auto_approve", False)))
+            auto_approve_layout.addWidget(checkbox)
+            auto_approve_checkboxes[deck_hash] = checkbox
+        layout.addWidget(auto_approve_group)
 
     # Keyboard Shortcuts section
     shortcuts_group = QGroupBox("Keyboard Shortcuts")
@@ -1398,7 +1418,8 @@ def show_global_settings_dialog(parent_dialog):
             remember_suggest_state_cb.isChecked()
         )
         settings["error_reporting_enabled"] = error_reporting_cb.isChecked()
-        settings["auto_approve"] = auto_approve_cb.isChecked()
+        for deck_hash, checkbox in auto_approve_checkboxes.items():
+            strings_data[deck_hash]["auto_approve"] = checkbox.isChecked()
         settings["shortcut_update_decks"] = (
             update_seq.toString() if not update_seq.isEmpty() else ""
         )

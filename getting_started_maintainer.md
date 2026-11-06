@@ -76,7 +76,7 @@ To bulk upload media files, you can also click the gear icon next to your deck a
 Your subscribers can pull missing media files by using "Download Missing Media" respectively
 
 ### Add notes and subdecks
-If you happen to want to add more notes, just select them in your browser (Ctrl + B), hit right click and select "Ankicollab : Bulk suggest notes". You can then review them on the site (if you haven't turned on [auto approve changes](#auto-approve-changes)).
+If you happen to want to add more notes, just select them in your browser (Ctrl + B), hit right click and select "Ankicollab : Bulk suggest notes". You can then review them on the site (if you didn't [auto approve them](#auto-approve-changes)).
 
 ![](https://i.imgur.com/tV2tOga.png)
 
@@ -142,17 +142,15 @@ Removal requests disregard the Auto Approve Changes feature, they always require
 
 ## Auto Approve Changes
 
-For convenience, you can let the system auto approve all changes you (or other maintainers) make.
+For convenience, you can let the system auto approve changes you (or other maintainers) make. Whenever you suggest a change or a new note, tick "Approve automatically (maintainers only)" in the dialog. This applies to that suggestion only.
 
-Once you're logged in, open the Subscription Manager Pop-Up by clicking AnkiCollab → "Edit subscriptions"
+To have the box ticked by default for a deck, open the Subscription Manager Pop-Up by clicking AnkiCollab → "Edit subscriptions" once you're logged in.
 
 Open The Global Settings window:
 
 ![Edit Subscriptions - Arrow on Global Settings](https://i.imgur.com/Q8tYvQP.png)
 
-Check the Auto Approve Changes (Maintainer only) option and press Save Settings.
-
-![Auto Approve Checkbox - Blue Arrow](https://i.imgur.com/oshaYaB.png)
+Tick the deck under Auto-approve changes (maintainers only) and press Save Settings. You can still untick the box in the dialog for any one suggestion.
 
 As mentioned above, Card deletion requests are always required to be reviewed on the Website.
 
