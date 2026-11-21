@@ -669,6 +669,12 @@ _DEFAULT_BUTTON_STATE = (
     _OPEN_NOTE_TIP,
     True,
 )
+# A note outside every subscribed deck can be neither suggested nor opened
+_NOT_IN_SUBSCRIBED_DECK = "not_in_subscribed_deck"
+_NOT_IN_SUBSCRIBED_DECK_TIP = (
+    "AnkiCollab: This note isn't in a deck you're subscribed to"
+)
+
 _BUTTON_STATES = {
     note_status.NoteStatus.NOT_ON_COLLAB: (
         "AC: Suggest new note",
@@ -682,6 +688,13 @@ _BUTTON_STATES = {
         "AnkiCollab: This note was deleted from the deck on AnkiCollab",
         False,
         "AnkiCollab: This note was deleted from the deck on AnkiCollab",
+        False,
+    ),
+    _NOT_IN_SUBSCRIBED_DECK: (
+        _SUGGEST_CHANGES_LABEL,
+        _NOT_IN_SUBSCRIBED_DECK_TIP,
+        False,
+        _NOT_IN_SUBSCRIBED_DECK_TIP,
         False,
     ),
 }
@@ -704,7 +717,9 @@ def _set_editor_button(editor, button_id: str, label, tip: str, enabled: bool):
     editor.web.eval(f"(function apply(tries) {{ {script} }})(20);")
 
 
-def _note_status_for_editor(note) -> Optional[note_status.NoteStatus]:
+def _note_status_for_editor(note):
+    """The note's ``NoteStatus``, ``_NOT_IN_SUBSCRIBED_DECK``, or ``None``
+    when it cannot be told."""
     if note is None or not note.id:
         return None
     cards = note.cards()
@@ -712,7 +727,7 @@ def _note_status_for_editor(note) -> Optional[note_status.NoteStatus]:
         return None
     deck_hash, _error = get_deck_hash_from_card(cards[0])
     if deck_hash is None:
-        return None
+        return _NOT_IN_SUBSCRIBED_DECK
     store = note_status.CollabNoteStore.for_current_profile()
     if store is None:
         return None

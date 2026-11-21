@@ -483,14 +483,28 @@ class TestEditorButtons:
         assert "b.disabled = false" in suggest
         assert "b.disabled = false" in self._button(scripts, hooks._OPEN_BUTTON_ID)
 
-    def test_note_outside_a_subscribed_deck_resets_the_buttons(self, store):
+    def test_note_outside_a_subscribed_deck_disables_both_buttons(self, store):
+        """Suggesting or opening such a note only fails with "Cannot find the
+        Cloud Deck", so the buttons say so up front."""
         store.mark_complete("deck1")
 
         scripts = self._scripts(store, self._editor("a"), deck_hash=None)
 
-        assert '"AC: Suggest changes"' in self._button(
-            scripts, hooks._SUGGEST_BUTTON_ID
-        )
+        suggest = self._button(scripts, hooks._SUGGEST_BUTTON_ID)
+        open_note = self._button(scripts, hooks._OPEN_BUTTON_ID)
+        assert '"AC: Suggest changes"' in suggest
+        assert "b.disabled = true" in suggest
+        assert "b.disabled = true" in open_note
+        assert "subscribed to" in suggest and "subscribed to" in open_note
+
+    def test_a_note_without_cards_resets_the_buttons(self, store):
+        editor = self._editor("a")
+        editor.note.cards.return_value = []
+
+        scripts = self._scripts(store, editor)
+
+        assert "b.disabled = false" in self._button(scripts, hooks._SUGGEST_BUTTON_ID)
+        assert "b.disabled = false" in self._button(scripts, hooks._OPEN_BUTTON_ID)
 
     def test_a_failing_lookup_resets_the_buttons(self, store):
         broken = MagicMock()
