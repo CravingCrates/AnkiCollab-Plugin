@@ -56,6 +56,8 @@ _FAKE_MODULES = [
     "anki.utils",
     "anki.sound",
     "sentry_sdk",
+    "sentry_sdk.integrations",
+    "sentry_sdk.integrations.logging",
 ]
 
 for _mod_name in _FAKE_MODULES:

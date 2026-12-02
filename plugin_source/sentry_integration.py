@@ -9,12 +9,27 @@ from typing import Any, Dict, Tuple, Optional
 from urllib.parse import urlparse
 
 import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 from .utils import get_logger
 
 from . import config_manager
 
 LOGGER = get_logger("ankicollab.sentry")
+
+SENTRY_DATA_COLLECTION: Dict[str, Any] = {
+    "user_info": False,
+    "http_bodies": [],
+    "cookies": {"mode": "off"},
+    "http_headers": {"request": {"mode": "off"}},
+    "url_query_params": {"mode": "off"},
+    "graphql": {"document": False, "variables": False},
+    "gen_ai": {"inputs": False, "outputs": False},
+    "mcp": {"inputs": False, "outputs": False},
+    "database_query_data": False,
+    "queues": False,
+    "stack_frame_variables": False,
+}
 
 # Anki
 try:
@@ -165,7 +180,7 @@ def capture_media_exception(
         return
     try:
         sentry_context = _prepare_media_context(context)
-        with sentry_sdk.push_scope() as scope:  # type: ignore[attr-defined]
+        with sentry_sdk.new_scope() as scope:
             scope.set_level(level)
             scope.set_tag("component", component)
             _set_scope_metadata(scope, sentry_context, tags)
@@ -187,7 +202,7 @@ def capture_media_message(
         return
     try:
         sentry_context = _prepare_media_context(context)
-        with sentry_sdk.push_scope() as scope:  # type: ignore[attr-defined]
+        with sentry_sdk.new_scope() as scope:
             scope.set_level(level)
             scope.set_tag("component", component)
             _set_scope_metadata(scope, sentry_context, tags)
@@ -376,15 +391,21 @@ def init_sentry() -> None:
             dsn=dsn,
             environment=environment,
             release=release,
-            send_default_pii=False,
+            data_collection=SENTRY_DATA_COLLECTION,
             traces_sample_rate=0,
             sample_rate=sample_rate,
-            include_local_variables=False,
             before_send=_before_send_factory(addon_root),
             before_breadcrumb=_before_breadcrumb_factory(addon_root),
             default_integrations=True,
+            integrations=[
+                LoggingIntegration(
+                    level=None,
+                    breadcrumb_level=logging.INFO,
+                    event_level=None,
+                )
+            ],
             shutdown_timeout=0,
-            max_request_body_size="always",
+            max_request_body_size="never",
             send_client_reports=False,
             auto_session_tracking=False,
         )
@@ -399,14 +420,14 @@ def init_sentry() -> None:
         except Exception:
             anki_version = getattr(aqt, "appVersion", "unknown") if aqt else "unknown"
 
-        with sentry_sdk.configure_scope() as scope:  # type: ignore[attr-defined]
-            scope.set_tag("addon", "ankicollab")
-            scope.set_tag(
-                "python",
-                f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-            )
-            scope.set_tag("platform", platform.platform())
-            scope.set_tag("anki_version", anki_version)
+        scope = sentry_sdk.get_global_scope()
+        scope.set_tag("addon", "ankicollab")
+        scope.set_tag(
+            "python",
+            f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        )
+        scope.set_tag("platform", platform.platform())
+        scope.set_tag("anki_version", anki_version)
     except Exception as e:
         # Never let Sentry break the add-on
         LOGGER.warning(f"Sentry init skipped: {e}")
@@ -451,9 +472,7 @@ def is_sentry_enabled() -> bool:
 
         # SDK presence
         try:
-            from sentry_sdk import Hub  # type: ignore
-
-            return Hub.current.client is not None
+            return bool(sentry_sdk.is_initialized())
         except Exception:
             return False
     except Exception as e:
@@ -474,11 +493,10 @@ def get_sentry_status() -> Tuple[bool, str]:
         if not bool(settings.get("error_reporting_enabled", False)):
             return False, "Opt-out via settings"
         try:
-            from sentry_sdk import Hub  # type: ignore
-
+            initialized = bool(sentry_sdk.is_initialized())
             return (
-                Hub.current.client is not None,
-                "Enabled" if Hub.current.client else "Not initialized",
+                initialized,
+                "Enabled" if initialized else "Not initialized",
             )
         except Exception:
             return False, "SDK not available"
