@@ -650,6 +650,15 @@ class TestAutoApprove:
         assert config_manager.get_auto_approve("deck2") is False
         assert config_manager.get_auto_approve("not-subscribed") is False
 
+    @pytest.mark.parametrize("key", ["settings", "auth", "", None])
+    def test_reserved_or_invalid_keys_always_return_false(self, tmp_path, key):
+        self._activate(tmp_path)
+        config_manager.write_config(
+            {"settings": {"auto_approve": True}, "auth": {"auto_approve": True}}
+        )
+
+        assert config_manager.get_auto_approve(key) is False
+
     def test_is_not_read_from_auth(self, tmp_path):
         self._activate(tmp_path)
         config_manager.write_config({"deck1": {}})

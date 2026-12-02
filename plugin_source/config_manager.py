@@ -598,8 +598,9 @@ def _migrate_auto_approve(directory: Path) -> None:
 
     Older versions stored this maintainer setting next to the credentials, so
     a failed token refresh -- which clears the credentials -- silently reset
-    it. It now lives in ``config.json`` under ``settings``. Idempotent: once
-    the key is gone from ``auth.json`` this is a no-op.
+    it. It was moved to ``config.json`` under ``settings`` (and is then moved
+    onto each deck entry by :func:`_migrate_global_auto_approve`). Idempotent:
+    once the key is gone from ``auth.json`` this is a no-op.
 
     Best-effort, like every other write during activation: leaving the value
     in the wrong file for one more run beats blocking the profile from opening.
@@ -885,6 +886,12 @@ def get_auto_approve(deck_hash: str) -> bool:
     reset this. Only maintainers are actually auto-approved; the server ignores
     the request from anyone else.
     """
+    if (
+        not isinstance(deck_hash, str)
+        or not deck_hash
+        or deck_hash in ("settings", "auth")
+    ):
+        return False
     details = get_config().get(deck_hash)
     if not isinstance(details, dict):
         return False

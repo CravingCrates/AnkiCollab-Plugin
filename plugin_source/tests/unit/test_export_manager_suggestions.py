@@ -185,6 +185,18 @@ class TestSubmitDeckOpRequest:
             _submit_deck_op(_deck(mw_mock), 1, 5, "c", [], {})
         deck_initializer.remove_tags_from_notes.assert_not_called()
 
+    def test_none_auto_approve_and_commit_text_are_coerced(self, mw_mock):
+        with (
+            _enter(_submit_env()),
+            patch("api_client.api_client.post_gzip", return_value=_resp()) as post,
+        ):
+            _submit_deck_op(
+                _deck(mw_mock), 1, 5, None, [], {}, auto_approve=None  # type: ignore[arg-type]
+            )
+        payload = post.call_args.args[1]
+        assert payload["force_overwrite"] is False
+        assert payload["commit_text"] == ""
+
     def test_every_lookup_is_scoped_to_the_deck_hash_and_id(self, mw_mock):
         deck = _deck(mw_mock)
         with (
@@ -599,7 +611,7 @@ class TestOnSuggestDeckPrepared:
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", False)),
-            patch("export_manager.get_commit_info", return_value=(None, "text")),
+            patch("export_manager.get_commit_info", return_value=(None, None, False)),
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager.aqt.utils.tooltip") as tooltip,
         ):
@@ -715,6 +727,35 @@ class TestOnSuggestDeckPrepared:
         ):
             _on_suggest_deck_prepared(("deck", []), 7, "hash", 6, None, window)
 
+        query_op.return_value.run_in_background.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "dead_setup",
+        [
+            lambda w: setattr(
+                w.isVisible, "side_effect", RuntimeError("wrapped C/C++ object deleted")
+            ),
+            lambda w: setattr(w.isVisible, "return_value", False),
+        ],
+        ids=["deleted", "hidden"],
+    )
+    def test_dead_or_hidden_add_window_is_not_used_as_dialog_parent(
+        self, mw_mock, dead_setup
+    ):
+        window = MagicMock()
+        dead_setup(window)
+        with (
+            patch("export_manager.is_collection_available", return_value=True),
+            patch("export_manager.get_maintainer_data", return_value=("tok", False)),
+            patch(
+                "export_manager.get_commit_info", return_value=(6, "", False)
+            ) as commit_info,
+            patch("export_manager.QueryOp") as query_op,
+        ):
+            _on_suggest_deck_prepared(("deck", []), 7, "hash", 6, None, window)
+
+        assert commit_info.call_args.kwargs["parent"] is not window
+        window.activateWindow.assert_not_called()
         query_op.return_value.run_in_background.assert_called_once()
 
     def test_a_connection_error_is_reported(self, mw_mock):

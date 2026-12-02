@@ -25,6 +25,8 @@ from aqt.qt import (
     QKeySequenceEdit,
     QSizePolicy,
     QToolButton,
+    QScrollArea,
+    QFrame,
     Qt,
 )
 
@@ -1132,6 +1134,48 @@ intellectual property holder(s) to share it on AnkiCollab."""
     dialog.exec()
 
 
+def _deck_display_name(deck_hash: str, details: dict) -> str:
+    """Return the local Anki deck name for a subscription, falling back to its hash."""
+    deck_id = details.get("deckId")
+    if (
+        isinstance(deck_id, int)
+        and not isinstance(deck_id, bool)
+        and deck_id > 0
+        and mw.col
+    ):
+        try:
+            deck_name = mw.col.decks.name_if_exists(deck_id)
+            if deck_name:
+                return deck_name
+        except (KeyError, AttributeError, TypeError, ValueError):
+            pass
+    return deck_hash
+
+
+def _apply_global_settings(settings_updates: dict, auto_approve_by_deck: dict) -> None:
+    """Persist Global Settings against a fresh stored config snapshot.
+
+    Re-reads config at save time so concurrent writes (e.g. background syncs
+    or unsubscribes) are preserved and removed decks are never resurrected.
+    """
+    fresh_data = config_manager.get_stored_config()
+    if not isinstance(fresh_data, dict):
+        fresh_data = {}
+
+    fresh_settings = fresh_data.get("settings")
+    if not isinstance(fresh_settings, dict):
+        fresh_settings = {}
+        fresh_data["settings"] = fresh_settings
+    fresh_settings.update(settings_updates)
+
+    for deck_hash, enabled in auto_approve_by_deck.items():
+        details = fresh_data.get(deck_hash)
+        if isinstance(details, dict):
+            details["auto_approve"] = bool(enabled)
+
+    config_manager.write_config(fresh_data)
+
+
 def show_global_settings_dialog(parent_dialog):
     """Show settings dialog (formerly deck structure settings)"""
     colors = get_colors()
@@ -1154,7 +1198,7 @@ def show_global_settings_dialog(parent_dialog):
 
     # Get current settings
     strings_data = config_manager.get_stored_config()
-    if "settings" not in strings_data:
+    if not isinstance(strings_data.get("settings"), dict):
         strings_data["settings"] = {}
     settings = strings_data["settings"]
 
@@ -1226,11 +1270,14 @@ def show_global_settings_dialog(parent_dialog):
 
     # Auto-approve section
     auto_approve_checkboxes = {}
-    subscribed_decks = [
-        (deck_hash, details)
-        for deck_hash, details in strings_data.items()
-        if deck_hash not in ("settings", "auth") and isinstance(details, dict)
-    ]
+    subscribed_decks = sorted(
+        (
+            (deck_hash, details, _deck_display_name(deck_hash, details))
+            for deck_hash, details in strings_data.items()
+            if deck_hash not in ("settings", "auth") and isinstance(details, dict)
+        ),
+        key=lambda item: item[2].lower(),
+    )
     if subscribed_decks:
         auto_approve_group = QGroupBox("Auto-approve changes (maintainers only)")
         auto_approve_group.setStyleSheet(get_groupbox_style())
@@ -1239,16 +1286,28 @@ def show_global_settings_dialog(parent_dialog):
             "this deck. Only works if you are a maintainer of the deck."
         )
         auto_approve_layout = QVBoxLayout(auto_approve_group)
-        for deck_hash, details in subscribed_decks:
-            deck_name = (
-                mw.col.decks.name_if_exists(details.get("deckId", 0))
-                if mw.col
-                else None
+        if len(subscribed_decks) > 5:
+            scroll_area = QScrollArea()
+            scroll_area.setWidgetResizable(True)
+            scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+            scroll_area.setMaximumHeight(160)
+            scroll_area.setStyleSheet(
+                "QScrollArea { border: none; background: transparent; }"
             )
-            checkbox = QCheckBox(deck_name or deck_hash)
+            container = QWidget()
+            container.setStyleSheet("background: transparent;")
+            checkbox_layout = QVBoxLayout(container)
+            checkbox_layout.setContentsMargins(0, 0, 0, 0)
+            scroll_area.setWidget(container)
+            auto_approve_layout.addWidget(scroll_area)
+        else:
+            checkbox_layout = auto_approve_layout
+
+        for deck_hash, details, display_name in subscribed_decks:
+            checkbox = QCheckBox(display_name.replace("&", "&&"))
             checkbox.setStyleSheet(checkbox_style)
             checkbox.setChecked(bool(details.get("auto_approve", False)))
-            auto_approve_layout.addWidget(checkbox)
+            checkbox_layout.addWidget(checkbox)
             auto_approve_checkboxes[deck_hash] = checkbox
         layout.addWidget(auto_approve_group)
 
@@ -1409,24 +1468,33 @@ def show_global_settings_dialog(parent_dialog):
             if not askUser(result.message, parent=dialog, title="Shortcut Conflict"):
                 return
 
-        settings["preserve_deck_structure"] = True
-        settings["pull_on_startup"] = pull_on_startup_cb.isChecked()
-        settings["suspend_new_cards"] = suspend_new_cards_cb.isChecked()
-        settings["auto_move_cards"] = move_cards_cb.isChecked()
-        settings["keep_empty_subdecks"] = keep_empty_subdecks_cb.isChecked()
-        settings["remember_suggest_state_between_sessions"] = (
-            remember_suggest_state_cb.isChecked()
-        )
-        settings["error_reporting_enabled"] = error_reporting_cb.isChecked()
-        for deck_hash, checkbox in auto_approve_checkboxes.items():
-            strings_data[deck_hash]["auto_approve"] = checkbox.isChecked()
-        settings["shortcut_update_decks"] = (
-            update_seq.toString() if not update_seq.isEmpty() else ""
-        )
-        settings["shortcut_bulk_suggest"] = (
-            bulk_seq.toString() if not bulk_seq.isEmpty() else ""
-        )
-        config_manager.write_config(strings_data)
+        settings_updates = {
+            "preserve_deck_structure": True,
+            "pull_on_startup": pull_on_startup_cb.isChecked(),
+            "suspend_new_cards": suspend_new_cards_cb.isChecked(),
+            "auto_move_cards": move_cards_cb.isChecked(),
+            "keep_empty_subdecks": keep_empty_subdecks_cb.isChecked(),
+            "remember_suggest_state_between_sessions": (
+                remember_suggest_state_cb.isChecked()
+            ),
+            "error_reporting_enabled": error_reporting_cb.isChecked(),
+            "shortcut_update_decks": (
+                update_seq.toString() if not update_seq.isEmpty() else ""
+            ),
+            "shortcut_bulk_suggest": (
+                bulk_seq.toString() if not bulk_seq.isEmpty() else ""
+            ),
+        }
+        auto_approve_by_deck = {
+            deck_hash: checkbox.isChecked()
+            for deck_hash, checkbox in auto_approve_checkboxes.items()
+        }
+        try:
+            _apply_global_settings(settings_updates, auto_approve_by_deck)
+        except (config_manager.NoActiveProfileError, OSError) as exc:
+            logger.warning("Failed to save global settings: %s", exc)
+            showInfo(f"Could not save settings: {exc}", parent=dialog)
+            return
         # Apply telemetry setting immediately
         try:
             init_sentry()

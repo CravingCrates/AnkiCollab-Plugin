@@ -1053,6 +1053,8 @@ def _submit_deck_op(
 
     token, _ = get_maintainer_data(deckHash)
 
+    auto_approve = bool(auto_approve)
+
     if media_files_info and not token:
         # We raise an exception to be caught by QueryOp's failure handler
         raise ValueError("Login required to upload media with suggestion.")
@@ -1078,7 +1080,7 @@ def _submit_deck_op(
         "new_name": newName,
         "deck": deck_res,
         "rationale": rationale,
-        "commit_text": commit_text,
+        "commit_text": "" if commit_text is None else commit_text,
         "force_overwrite": auto_approve,
     }
     try:
@@ -1640,7 +1642,9 @@ def suggest_notes(
         def _on_suggest_failure(e: Exception):
             if isinstance(e, ApiConnectionError):
                 aqt.utils.showWarning(
-                    str(e), title="AnkiCollab - Connection Error", parent=parent_widget
+                    str(e),
+                    title="AnkiCollab - Connection Error",
+                    parent=_live_window(parent_widget) or mw,
                 )
                 return
             if not _handle_operation_aborted(e, "Suggestion"):
@@ -2274,7 +2278,7 @@ def get_commit_info(default_opt=0, parent=None, auto_approve=None):
 
     dialog = QDialog(parent)
     dialog.setWindowTitle("Suggest Changes")
-    dialog.setFixedWidth(320)
+    dialog.setFixedWidth(340)
     dialog.setStyleSheet(get_dialog_style())
 
     layout = QVBoxLayout()
@@ -2351,6 +2355,7 @@ def get_commit_info(default_opt=0, parent=None, auto_approve=None):
     if auto_approve is not None:
         autoApproveCheckbox = QCheckBox("Approve automatically (maintainers only)")
         autoApproveCheckbox.setChecked(bool(auto_approve))
+        autoApproveCheckbox.setStyleSheet(f"color: {colors['text_primary']};")
         autoApproveCheckbox.setToolTip(
             "Skips review if you maintain this deck. If you don't, it goes to the "
             "maintainers for review as usual."
@@ -2441,6 +2446,19 @@ def _prepare_deck_for_suggestion(
     return deck_repr, media_files
 
 
+def _live_window(window: Optional[Any]) -> Optional[Any]:
+    """Return *window* if its Qt widget is still alive and visible, else ``None``."""
+    if window is None:
+        return None
+    try:
+        is_visible = getattr(window, "isVisible", None)
+        if callable(is_visible) and is_visible() is False:
+            return None
+    except RuntimeError:
+        return None
+    return window
+
+
 def _focus_first_field(add_cards_window: Any) -> None:
     """Puts the cursor back in the Add window, ready for the next note."""
     try:
@@ -2461,7 +2479,8 @@ def _on_suggest_deck_prepared(
     add_cards_window: Optional[Any] = None,
 ):
     """Success callback after deck preparation for suggestions."""
-    parent_widget = add_cards_window or QApplication.focusWidget() or mw
+    live_add_window = _live_window(add_cards_window)
+    parent_widget = live_add_window or QApplication.focusWidget() or mw
 
     # Re-check collection availability after background operation
     if not is_collection_available():
@@ -2489,16 +2508,18 @@ def _on_suggest_deck_prepared(
         result = get_commit_info(
             rationale_id, parent=parent_widget, auto_approve=default_auto_approve
         )
-        if add_cards_window is not None:
-            _focus_first_field(add_cards_window)
+        live_add_window = _live_window(add_cards_window)
+        if live_add_window is not None:
+            _focus_first_field(live_add_window)
+        live_parent = live_add_window or QApplication.focusWidget() or mw
         if result is None or result[0] is None:
-            aqt.utils.tooltip("Suggestion cancelled.", parent=parent_widget)
+            aqt.utils.tooltip("Suggestion cancelled.", parent=live_parent)
             return
         final_rationale_id, commit_text, auto_approve = result
 
         # Step 2: Optimize Media (Background Op)
         op_optimize = QueryOp(
-            parent=parent_widget,
+            parent=live_parent,
             op=lambda col: _sync_optimize_media_and_update_refs(media_files),
             success=lambda result: _on_suggest_media_optimized(
                 result,
@@ -2519,11 +2540,12 @@ def _on_suggest_deck_prepared(
         op_optimize.run_in_background()
 
     except Exception as e:
+        err_parent = _live_window(parent_widget) or mw
         if isinstance(e, ApiConnectionError):
             aqt.utils.showWarning(
-                str(e), title="AnkiCollab - Connection Error", parent=parent_widget
+                str(e), title="AnkiCollab - Connection Error", parent=err_parent
             )
             return
         logger.error(f"Error in deck preparation callback: {e}")
         logger.error(traceback.format_exc())
-        show_exception(parent=parent_widget, exception=e)
+        show_exception(parent=err_parent, exception=e)
