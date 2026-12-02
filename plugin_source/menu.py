@@ -25,12 +25,11 @@ from aqt.qt import (
     QKeySequenceEdit,
     QSizePolicy,
     QToolButton,
-    QScrollArea,
-    QFrame,
     Qt,
 )
 
 from datetime import datetime, timezone
+from typing import Optional
 import webbrowser
 
 from . import config_manager
@@ -476,16 +475,75 @@ def _describe_consent_state(deck_hash, record, stats_supported):
     return text
 
 
+def _apply_subscription_settings(
+    deck_hash: str,
+    *,
+    local_deck_id: int,
+    new_notes_home_deck: Optional[int],
+    auto_approve: bool,
+    consent_update: Optional[tuple] = None,
+) -> bool:
+    """Persist per-subscription settings against a fresh stored config snapshot.
+
+    Re-reads config at save time so concurrent writes (e.g. background syncs
+    or other subscription changes) are preserved and a subscription removed
+    while the dialog was open is never resurrected.
+
+    Returns ``True`` if the subscription was updated, ``False`` if it no
+    longer exists in config.
+    """
+    if not deck_hash or deck_hash in ("settings", "auth"):
+        return False
+
+    fresh_data = config_manager.get_stored_config()
+    if not isinstance(fresh_data, dict):
+        return False
+
+    fresh_details = fresh_data.get(deck_hash)
+    if not isinstance(fresh_details, dict):
+        return False
+
+    fresh_details["deckId"] = local_deck_id
+    if new_notes_home_deck is None:
+        fresh_details.pop("new_notes_home_deck", None)
+    else:
+        fresh_details["new_notes_home_deck"] = new_notes_home_deck
+
+    fresh_details["auto_approve"] = bool(auto_approve)
+
+    if consent_update is not None:
+        write_consent, record, queue_erasure = consent_update
+        if record is None:
+            # Turning sharing off must never be blocked: drop the record so
+            # nothing can be uploaded, and queue the erase.
+            fresh_details.pop(consent.CONSENT_KEY, None)
+            fresh_details.pop(consent.LEGACY_KEY, None)
+        else:
+            fresh_details[consent.CONSENT_KEY] = record
+            fresh_details.pop(consent.LEGACY_KEY, None)
+        if write_consent is False:
+            # Re-sharing later has to send the full history again.
+            consent.reset_stats_watermark(fresh_details)
+        if queue_erasure:
+            consent.add_to_queue(fresh_data, deck_hash)
+
+    config_manager.write_config(fresh_data)
+    return True
+
+
 def edit_subscription_details(deck_hash, parent_dialog):
     """Edit detailed settings for a specific subscription"""
     colors = get_colors()
 
     strings_data = config_manager.get_stored_config()
-    if deck_hash not in strings_data:
+    details = strings_data.get(deck_hash) if isinstance(strings_data, dict) else None
+    if (
+        not deck_hash
+        or deck_hash in ("settings", "auth")
+        or not isinstance(details, dict)
+    ):
         showInfo("Subscription not found!")
         return
-
-    details = strings_data[deck_hash]
 
     dialog = QDialog(parent_dialog)
     dialog.setWindowTitle("Subscription Settings")
@@ -654,6 +712,26 @@ def edit_subscription_details(deck_hash, parent_dialog):
 
     layout.addWidget(review_group)
 
+    # Suggestions (per-subscription auto-approve default for maintainers)
+    suggestions_group = QGroupBox("Suggestions")
+    suggestions_group.setStyleSheet(get_groupbox_style())
+    suggestions_layout = QVBoxLayout(suggestions_group)
+
+    auto_approve_cb = QCheckBox("Auto-approve changes by default (maintainers only)")
+    auto_approve_cb.setStyleSheet(f"color: {colors['text_primary']};")
+    auto_approve_cb.setChecked(bool(details.get("auto_approve", False)))
+    suggestions_layout.addWidget(auto_approve_cb)
+
+    auto_approve_hint = QLabel(
+        "Pre-checks 'Approve automatically' when you suggest changes to this "
+        "deck. Only takes effect if you are a maintainer of this deck."
+    )
+    auto_approve_hint.setWordWrap(True)
+    auto_approve_hint.setStyleSheet(f"color: {colors['text_muted']}; font-size: 11px;")
+    suggestions_layout.addWidget(auto_approve_hint)
+
+    layout.addWidget(suggestions_group)
+
     # Buttons - Cancel on left, Save on right
     button_layout = QHBoxLayout()
     button_layout.addStretch()
@@ -671,16 +749,24 @@ def edit_subscription_details(deck_hash, parent_dialog):
                 showInfo("Anki collection is not available. Please try again.")
                 return
 
-            # Validate deck selection
+            # Validate deck selections before prompting for consent erasure
             local_deck_name = local_deck_combo.currentText()
             if not local_deck_name:
                 showInfo("Please select a local deck.")
                 return
 
+            new_notes_deck_name = None
+            if not same_deck_radio.isChecked():
+                new_notes_deck_name = new_notes_combo.currentText()
+                if not new_notes_deck_name:
+                    showInfo("Please select a new notes deck.")
+                    return
+
             # Consent is written only when the user changed it. Writing on
             # every save would let someone record a decline just by opening
             # this window to change a deck.
             erase_requested = False
+            consent_update = None
             plan = (
                 consent.plan_change(rendered_consent, share_checkbox.isChecked())
                 if stats_supported
@@ -698,48 +784,33 @@ def edit_subscription_details(deck_hash, parent_dialog):
                 erase_requested = plan.queue_erasure
 
                 record = consent.build_record(plan.write)
-                if record is None:
-                    if plan.write:
-                        showInfo(
-                            "Could not verify your AnkiCollab account. Please "
-                            "log in and try again."
-                        )
-                        return
-                    # Turning sharing off must never be blocked: drop the
-                    # record so nothing can be uploaded, and queue the erase.
-                    details.pop(consent.CONSENT_KEY, None)
-                    details.pop(consent.LEGACY_KEY, None)
-                else:
-                    details[consent.CONSENT_KEY] = record
-                    details.pop(consent.LEGACY_KEY, None)
-                if plan.write is False:
-                    # Re-sharing later has to send the full history again.
-                    consent.reset_stats_watermark(details)
-                if plan.queue_erasure:
-                    consent.add_to_queue(strings_data, deck_hash)
-
-            # Save local deck
-            local_deck_id = mw.col.decks.id(local_deck_name)
-            details["deckId"] = local_deck_id
-
-            # Save new notes deck
-            if same_deck_radio.isChecked():
-                # Remove new_notes_home_deck if it exists
-                if "new_notes_home_deck" in details:
-                    del details["new_notes_home_deck"]
-            else:
-                # Validate new notes deck selection
-                new_notes_deck_name = new_notes_combo.currentText()
-                if not new_notes_deck_name:
-                    showInfo("Please select a new notes deck.")
+                if record is None and plan.write:
+                    showInfo(
+                        "Could not verify your AnkiCollab account. Please "
+                        "log in and try again."
+                    )
                     return
+                consent_update = (plan.write, record, plan.queue_erasure)
 
-                # Set custom new notes deck
-                new_notes_deck_id = mw.col.decks.id(new_notes_deck_name)
-                details["new_notes_home_deck"] = new_notes_deck_id
+            local_deck_id = mw.col.decks.id(local_deck_name)
+            new_notes_deck_id = (
+                None
+                if same_deck_radio.isChecked()
+                else mw.col.decks.id(new_notes_deck_name)
+            )
 
-            # Save to config
-            config_manager.write_config(strings_data)
+            # Save to config against a fresh snapshot
+            if not _apply_subscription_settings(
+                deck_hash,
+                local_deck_id=local_deck_id,
+                new_notes_home_deck=new_notes_deck_id,
+                auto_approve=auto_approve_cb.isChecked(),
+                consent_update=consent_update,
+            ):
+                showInfo("Subscription no longer exists.", parent=dialog)
+                dialog.reject()
+                return
+
             dialog.accept()
             parent_dialog.accept()  # Close parent dialog
             on_edit_list()  # Reopen with updated data
@@ -1134,29 +1205,12 @@ intellectual property holder(s) to share it on AnkiCollab."""
     dialog.exec()
 
 
-def _deck_display_name(deck_hash: str, details: dict) -> str:
-    """Return the local Anki deck name for a subscription, falling back to its hash."""
-    deck_id = details.get("deckId")
-    if (
-        isinstance(deck_id, int)
-        and not isinstance(deck_id, bool)
-        and deck_id > 0
-        and mw.col
-    ):
-        try:
-            deck_name = mw.col.decks.name_if_exists(deck_id)
-            if deck_name:
-                return deck_name
-        except (KeyError, AttributeError, TypeError, ValueError):
-            pass
-    return deck_hash
-
-
-def _apply_global_settings(settings_updates: dict, auto_approve_by_deck: dict) -> None:
+def _apply_global_settings(settings_updates: dict) -> None:
     """Persist Global Settings against a fresh stored config snapshot.
 
-    Re-reads config at save time so concurrent writes (e.g. background syncs
-    or unsubscribes) are preserved and removed decks are never resurrected.
+    Re-reads config at save time so concurrent writes (e.g. background syncs,
+    unsubscribes, or per-subscription settings) are preserved and removed decks
+    are never resurrected.
     """
     fresh_data = config_manager.get_stored_config()
     if not isinstance(fresh_data, dict):
@@ -1167,11 +1221,6 @@ def _apply_global_settings(settings_updates: dict, auto_approve_by_deck: dict) -
         fresh_settings = {}
         fresh_data["settings"] = fresh_settings
     fresh_settings.update(settings_updates)
-
-    for deck_hash, enabled in auto_approve_by_deck.items():
-        details = fresh_data.get(deck_hash)
-        if isinstance(details, dict):
-            details["auto_approve"] = bool(enabled)
 
     config_manager.write_config(fresh_data)
 
@@ -1267,49 +1316,6 @@ def show_global_settings_dialog(parent_dialog):
     # Add to group
     global_layout.addWidget(error_reporting_cb)
     layout.addWidget(global_group)
-
-    # Auto-approve section
-    auto_approve_checkboxes = {}
-    subscribed_decks = sorted(
-        (
-            (deck_hash, details, _deck_display_name(deck_hash, details))
-            for deck_hash, details in strings_data.items()
-            if deck_hash not in ("settings", "auth") and isinstance(details, dict)
-        ),
-        key=lambda item: item[2].lower(),
-    )
-    if subscribed_decks:
-        auto_approve_group = QGroupBox("Auto-approve changes (maintainers only)")
-        auto_approve_group.setStyleSheet(get_groupbox_style())
-        auto_approve_group.setToolTip(
-            "Ticks 'Approve automatically' by default when you suggest changes to "
-            "this deck. Only works if you are a maintainer of the deck."
-        )
-        auto_approve_layout = QVBoxLayout(auto_approve_group)
-        if len(subscribed_decks) > 5:
-            scroll_area = QScrollArea()
-            scroll_area.setWidgetResizable(True)
-            scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-            scroll_area.setMaximumHeight(160)
-            scroll_area.setStyleSheet(
-                "QScrollArea { border: none; background: transparent; }"
-            )
-            container = QWidget()
-            container.setStyleSheet("background: transparent;")
-            checkbox_layout = QVBoxLayout(container)
-            checkbox_layout.setContentsMargins(0, 0, 0, 0)
-            scroll_area.setWidget(container)
-            auto_approve_layout.addWidget(scroll_area)
-        else:
-            checkbox_layout = auto_approve_layout
-
-        for deck_hash, details, display_name in subscribed_decks:
-            checkbox = QCheckBox(display_name.replace("&", "&&"))
-            checkbox.setStyleSheet(checkbox_style)
-            checkbox.setChecked(bool(details.get("auto_approve", False)))
-            checkbox_layout.addWidget(checkbox)
-            auto_approve_checkboxes[deck_hash] = checkbox
-        layout.addWidget(auto_approve_group)
 
     # Keyboard Shortcuts section
     shortcuts_group = QGroupBox("Keyboard Shortcuts")
@@ -1485,12 +1491,8 @@ def show_global_settings_dialog(parent_dialog):
                 bulk_seq.toString() if not bulk_seq.isEmpty() else ""
             ),
         }
-        auto_approve_by_deck = {
-            deck_hash: checkbox.isChecked()
-            for deck_hash, checkbox in auto_approve_checkboxes.items()
-        }
         try:
-            _apply_global_settings(settings_updates, auto_approve_by_deck)
+            _apply_global_settings(settings_updates)
         except (config_manager.NoActiveProfileError, OSError) as exc:
             logger.warning("Failed to save global settings: %s", exc)
             showInfo(f"Could not save settings: {exc}", parent=dialog)
