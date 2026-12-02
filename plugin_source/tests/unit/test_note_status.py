@@ -516,6 +516,39 @@ class TestEditorButtons:
             scripts, hooks._SUGGEST_BUTTON_ID
         )
 
+    def test_no_active_profile_resets_the_buttons(self):
+        editor = self._editor("a")
+        with (
+            patch.object(
+                note_status.CollabNoteStore,
+                "for_current_profile",
+                return_value=None,
+            ),
+            patch(
+                "hooks.get_deck_hash_from_card",
+                return_value=(None, "Cannot find"),
+            ) as mock_get_hash,
+        ):
+            hooks.update_editor_note_status(editor)
+
+        mock_get_hash.assert_not_called()
+        scripts = [c.args[0] for c in editor.web.eval.call_args_list]
+        assert "b.disabled = false" in self._button(scripts, hooks._SUGGEST_BUTTON_ID)
+        assert "b.disabled = false" in self._button(scripts, hooks._OPEN_BUTTON_ID)
+
+    def test_button_update_script_guards_against_stale_retries(self, store):
+        scripts = self._scripts(store, self._editor("a"))
+        suggest = self._button(scripts, hooks._SUGGEST_BUTTON_ID)
+        assert "_acBtnGen" in suggest
+        assert "g[id] !== gen" in suggest
+
+    def test_suggest_from_editor_ignores_missing_or_unsaved_note(self):
+        for note in (None, SimpleNamespace(id=0)):
+            editor = SimpleNamespace(note=note, web=MagicMock())
+            with patch("hooks.suggest_notes") as suggest:
+                hooks._suggest_from_editor(editor)
+            suggest.assert_not_called()
+
 
 class TestRefreshAndExportUpdates:
     def test_refresh_requests_missing_decks_with_auth_when_logged_in(

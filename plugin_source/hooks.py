@@ -609,13 +609,16 @@ def _open_note_on_ankicollab(note_id: NoteId, editor=None) -> None:
 
 
 def _suggest_from_editor(editor) -> None:
+    note = getattr(editor, "note", None)
+    if note is None or not note.id:
+        return
     try:
-        status = _note_status_for_editor(getattr(editor, "note", None))
+        status = _note_status_for_editor(note)
     except Exception as e:
         logger.warning(f"Could not read the AnkiCollab status of a note: {e}")
         status = None
     rationale = 6 if status is note_status.NoteStatus.NOT_ON_COLLAB else 2
-    suggest_notes([editor.note.id], rationale, editor=editor)
+    suggest_notes([note.id], rationale, editor=editor)
 
 
 def init_editor_card(buttons: List[str], editor):
@@ -702,11 +705,19 @@ _BUTTON_STATES = {
 
 def _set_editor_button(editor, button_id: str, label, tip: str, enabled: bool):
     # The editor adds its toolbar buttons after the first note has loaded, so
-    # keep looking for the button for up to 2 seconds before giving up
+    # keep looking for the button for up to 2 seconds before giving up.
+    # A per-button generation counter keeps a late retry from overwriting a
+    # newer note's state.
     script = (
-        "var b = document.getElementById(%s);"
+        "var id = %s;"
+        " var g = (window._acBtnGen = window._acBtnGen || {});"
+        " var gen = (g[id] = (g[id] || 0) + 1);"
+        " (function apply(tries) {"
+        " if (g[id] !== gen) return;"
+        " var b = document.getElementById(id);"
         " if (!b) { if (tries > 0) setTimeout(function () { apply(tries - 1); }, 100); return; }"
         "%s b.title = %s; b.disabled = %s;"
+        " })(20);"
         % (
             json.dumps(button_id),
             f" b.textContent = {json.dumps(label)};" if label is not None else "",
@@ -714,7 +725,7 @@ def _set_editor_button(editor, button_id: str, label, tip: str, enabled: bool):
             "false" if enabled else "true",
         )
     )
-    editor.web.eval(f"(function apply(tries) {{ {script} }})(20);")
+    editor.web.eval(f"(function () {{ {script} }})();")
 
 
 def _note_status_for_editor(note):
@@ -725,12 +736,12 @@ def _note_status_for_editor(note):
     cards = note.cards()
     if not cards:
         return None
-    deck_hash, _error = get_deck_hash_from_card(cards[0])
-    if deck_hash is None:
-        return _NOT_IN_SUBSCRIBED_DECK
     store = note_status.CollabNoteStore.for_current_profile()
     if store is None:
         return None
+    deck_hash, _error = get_deck_hash_from_card(cards[0])
+    if deck_hash is None:
+        return _NOT_IN_SUBSCRIBED_DECK
     return store.status(note.guid, deck_hash)
 
 
