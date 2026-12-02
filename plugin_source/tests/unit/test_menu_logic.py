@@ -14,6 +14,8 @@ import pytest
 import config_manager
 import consent
 from menu import (
+    _apply_global_settings,
+    _deck_display_name,
     add_to_table,
     delete_subscription,
     on_login_manager_btn,
@@ -439,3 +441,71 @@ class TestMainThreadLoginUiSafety:
 
         get_token_mock.assert_not_called()
         logout_mock.assert_called_once_with(False)
+
+
+class TestGlobalSettingsHelpers:
+    def test_deck_display_name_resolves_valid_id(self, mw_mock):
+        mw_mock.col.decks.name_if_exists.return_value = "Anatomy & Physiology"
+
+        assert _deck_display_name("alpha-beta-gamma", {"deckId": 42}) == (
+            "Anatomy & Physiology"
+        )
+        mw_mock.col.decks.name_if_exists.assert_called_once_with(42)
+
+    @pytest.mark.parametrize(
+        "details",
+        [
+            {},
+            {"deckId": None},
+            {"deckId": 0},
+            {"deckId": True},
+            {"deckId": "42"},
+        ],
+    )
+    def test_deck_display_name_falls_back_to_hash_for_invalid_ids(
+        self, mw_mock, details
+    ):
+        assert _deck_display_name("alpha-beta-gamma", details) == "alpha-beta-gamma"
+        mw_mock.col.decks.name_if_exists.assert_not_called()
+
+    @pytest.mark.parametrize("exc_cls", [TypeError, KeyError])
+    def test_deck_display_name_handles_deck_lookup_errors(self, mw_mock, exc_cls):
+        mw_mock.col.decks.name_if_exists.side_effect = exc_cls("bad")
+
+        assert (
+            _deck_display_name("alpha-beta-gamma", {"deckId": 99}) == "alpha-beta-gamma"
+        )
+
+    def test_apply_global_settings_preserves_concurrent_changes_and_drops(self):
+        # Simulate config modified concurrently (deck1 updated, deck2 removed)
+        # while the settings dialog was open.
+        config_manager.write_config(
+            {
+                "settings": {"pull_on_startup": False, "keep_me": "yes"},
+                "deck1": {"deckId": 1, "timestamp": "2026-12-01 00:00:00"},
+            }
+        )
+
+        _apply_global_settings(
+            {"pull_on_startup": True},
+            {"deck1": True, "deck2": True},
+        )
+
+        stored = config_manager.get_stored_config()
+        assert stored["settings"]["pull_on_startup"] is True
+        assert stored["settings"]["keep_me"] == "yes"
+        assert stored["deck1"] == {
+            "deckId": 1,
+            "timestamp": "2026-12-01 00:00:00",
+            "auto_approve": True,
+        }
+        assert "deck2" not in stored
+
+    def test_apply_global_settings_repairs_corrupt_settings(self):
+        config_manager.write_config({"settings": "corrupt", "deck1": {"deckId": 1}})
+
+        _apply_global_settings({"pull_on_startup": True}, {"deck1": False})
+
+        stored = config_manager.get_stored_config()
+        assert stored["settings"] == {"pull_on_startup": True}
+        assert stored["deck1"]["auto_approve"] is False

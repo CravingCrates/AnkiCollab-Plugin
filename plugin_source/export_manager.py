@@ -238,7 +238,7 @@ def get_maintainer_data(deckHash):
     from .api_client import api_client
 
     token = auth_manager.get_token()
-    auto_approve = config_manager.get_auto_approve()
+    auto_approve = config_manager.get_auto_approve(deckHash)
 
     if token:
         try:
@@ -1028,6 +1028,7 @@ def _submit_deck_op(
     media_files_info: List[Dict],
     media_file_paths: Dict[str, str],
     media_files_refresh: Optional[List[Tuple[str, str]]] = None,
+    auto_approve: bool = False,
 ) -> Optional[Tuple[str, str, List[Dict], Dict[str, str], bool]]:
     assert mw.col is not None, "Collection must be available for deck submission"
     deckHash = get_deck_hash_from_did(did)
@@ -1050,25 +1051,21 @@ def _submit_deck_op(
     newName = get_local_deck_from_hash(deckHash)
     deckPath = mw.col.decks.name(did)  # type: ignore
 
-    token, force_overwrite = get_maintainer_data(deckHash)
+    token, _ = get_maintainer_data(deckHash)
+
+    auto_approve = bool(auto_approve)
 
     if media_files_info and not token:
         # We raise an exception to be caught by QueryOp's failure handler
         raise ValueError("Login required to upload media with suggestion.")
 
-    if not token and force_overwrite:
-        # Invalid state, token expired but auto-approve was likely set
+    if not token and auto_approve:
+        # Invalid state, token expired but auto-approve was requested
         raise ValueError(
             "Login expired or invalid. Please log in again via AnkiCollab menu."
         )
 
-    # Adjust rationale/commit based on maintainer status
-    effective_rationale = rationale
-    effective_commit_text = commit_text
-    if token and force_overwrite:
-        effective_rationale = 10  # Other
-        effective_commit_text = ""  # Useless anyway
-    elif rationale is None:
+    if rationale is None:
         # Should be caught by UI, but handle defensively
         raise ValueError("Submission rationale is missing.")
 
@@ -1082,9 +1079,9 @@ def _submit_deck_op(
         "deck_path": deckPath,
         "new_name": newName,
         "deck": deck_res,
-        "rationale": effective_rationale,
-        "commit_text": effective_commit_text,
-        "force_overwrite": force_overwrite,
+        "rationale": rationale,
+        "commit_text": "" if commit_text is None else commit_text,
+        "force_overwrite": auto_approve,
     }
     try:
         from .api_client import api_client
@@ -1094,7 +1091,7 @@ def _submit_deck_op(
         response.raise_for_status()
 
         logger.info(f"Deck submission response status: {response.status_code}")
-        if force_overwrite:
+        if auto_approve:
             try:
                 store = note_status.CollabNoteStore.for_current_profile()
                 if store is not None:
@@ -1568,10 +1565,22 @@ def _start_media_upload(
     op.run_in_background()
 
 
-def suggest_notes(nids: List[int], rationale_id: int, editor: Optional[Any] = None):
-    """Suggest changes for specific notes."""
+def suggest_notes(
+    nids: List[int],
+    rationale_id: int,
+    editor: Optional[Any] = None,
+    add_cards_window: Optional[Any] = None,
+):
+    """Suggest changes for specific notes.
+
+    ``add_cards_window`` is the Add window the note was just added from, if any.
+    """
     # use editor.widget if provided, else focusWidget or mw as fallback
-    parent_widget = editor.widget if editor else QApplication.focusWidget() or mw
+    parent_widget = (
+        editor.widget
+        if editor
+        else add_cards_window or QApplication.focusWidget() or mw
+    )
 
     # Check collection availability with user-friendly message
     if not is_collection_available():
@@ -1633,7 +1642,9 @@ def suggest_notes(nids: List[int], rationale_id: int, editor: Optional[Any] = No
         def _on_suggest_failure(e: Exception):
             if isinstance(e, ApiConnectionError):
                 aqt.utils.showWarning(
-                    str(e), title="AnkiCollab - Connection Error", parent=parent_widget
+                    str(e),
+                    title="AnkiCollab - Connection Error",
+                    parent=_live_window(parent_widget) or mw,
                 )
                 return
             if not _handle_operation_aborted(e, "Suggestion"):
@@ -1647,7 +1658,7 @@ def suggest_notes(nids: List[int], rationale_id: int, editor: Optional[Any] = No
             success=lambda result: QTimer.singleShot(
                 0,
                 lambda result=result: _on_suggest_deck_prepared(
-                    result, did, deckHash, rationale_id, editor
+                    result, did, deckHash, rationale_id, editor, add_cards_window
                 ),
             ),
         ).failure(_on_suggest_failure)
@@ -1708,6 +1719,7 @@ def _on_suggest_media_optimized(
     rationale_id: int,
     commit_text: str,
     editor: Optional[Any],
+    auto_approve: bool = False,
 ):
     """Update media references AND FINALLY UPLOAD THE DECK ."""
     # Runs on Main Thread
@@ -1729,6 +1741,7 @@ def _on_suggest_media_optimized(
                 files_info,
                 file_paths,
                 media_files_refresh=media_files,
+                auto_approve=auto_approve,
             ),
             success=lambda result: _on_suggest_deck_submitted(result, editor),
         )
@@ -2234,7 +2247,13 @@ def _on_export_media_uploaded(upload_result: Dict[str, Any]):
     # No rating request after initial export
 
 
-def get_commit_info(default_opt=0, parent=None):
+def get_commit_info(default_opt=0, parent=None, auto_approve=None):
+    """Asks what kind of change this is.
+
+    Returns ``(rationale, details, auto_approve)``, or ``(None, None, False)``
+    if cancelled. Pass ``auto_approve`` to offer the auto-approve checkbox,
+    pre-filled with that value; leave it as ``None`` where it does not apply.
+    """
     options = [
         "None",
         "Deck Creation",
@@ -2259,7 +2278,7 @@ def get_commit_info(default_opt=0, parent=None):
 
     dialog = QDialog(parent)
     dialog.setWindowTitle("Suggest Changes")
-    dialog.setFixedWidth(320)
+    dialog.setFixedWidth(340)
     dialog.setStyleSheet(get_dialog_style())
 
     layout = QVBoxLayout()
@@ -2332,6 +2351,17 @@ def get_commit_info(default_opt=0, parent=None):
     textEdit.textChanged.connect(checkLength)
     layout.addWidget(textEdit)
 
+    autoApproveCheckbox = None
+    if auto_approve is not None:
+        autoApproveCheckbox = QCheckBox("Approve automatically (maintainers only)")
+        autoApproveCheckbox.setChecked(bool(auto_approve))
+        autoApproveCheckbox.setStyleSheet(f"color: {colors['text_primary']};")
+        autoApproveCheckbox.setToolTip(
+            "Skips review if you maintain this deck. If you don't, it goes to the "
+            "maintainers for review as usual."
+        )
+        layout.addWidget(autoApproveCheckbox)
+
     # Keyboard shortcut hint
     hintLabel = QLabel("Ctrl+Enter to submit")
     hintLabel.setStyleSheet(f"font-size: 10px; color: {colors['text_muted']};")
@@ -2370,12 +2400,16 @@ def get_commit_info(default_opt=0, parent=None):
                 listWidget.row(selected_item) + 1
             )  # +1 because we skipped "None"
             additional_info = textEdit.toPlainText().strip()
-            return rationale, additional_info
+            return (
+                rationale,
+                additional_info,
+                autoApproveCheckbox is not None and autoApproveCheckbox.isChecked(),
+            )
         else:
             aqt.utils.tooltip("No rationale selected.", parent=dialog)
-            return None, None
+            return None, None, False
 
-    return None, None
+    return None, None, False
 
 
 def _prepare_deck_for_suggestion(
@@ -2412,15 +2446,41 @@ def _prepare_deck_for_suggestion(
     return deck_repr, media_files
 
 
+def _live_window(window: Optional[Any]) -> Optional[Any]:
+    """Return *window* if its Qt widget is still alive and visible, else ``None``."""
+    if window is None:
+        return None
+    try:
+        is_visible = getattr(window, "isVisible", None)
+        if callable(is_visible) and is_visible() is False:
+            return None
+    except RuntimeError:
+        return None
+    return window
+
+
+def _focus_first_field(add_cards_window: Any) -> None:
+    """Puts the cursor back in the Add window, ready for the next note."""
+    try:
+        add_cards_window.activateWindow()
+        add_cards_window.editor.web.setFocus()
+        add_cards_window.editor.web.eval("focusField(0);")
+    except Exception as e:
+        # The window may have closed in the meantime
+        logger.warning(f"Could not refocus the Add window: {e}")
+
+
 def _on_suggest_deck_prepared(
     prepare_result: Tuple[Deck, List[Tuple[str, str]]],
     did: Any,
     deckHash: str,
     rationale_id: int,
     editor: Optional[Any],
+    add_cards_window: Optional[Any] = None,
 ):
     """Success callback after deck preparation for suggestions."""
-    parent_widget = QApplication.focusWidget() or mw
+    live_add_window = _live_window(add_cards_window)
+    parent_widget = live_add_window or QApplication.focusWidget() or mw
 
     # Re-check collection availability after background operation
     if not is_collection_available():
@@ -2435,9 +2495,8 @@ def _on_suggest_deck_prepared(
 
     try:
         # --- Get Commit Info (Main Thread - UI Interaction) ---
-        commit_text = ""
-        final_rationale_id = rationale_id
-        token, force_overwrite = get_maintainer_data(deckHash)  # Check login status
+        # The stored value is only what the dialog's checkbox starts as
+        token, default_auto_approve = get_maintainer_data(deckHash)
 
         if not token:
             aqt.utils.showWarning(
@@ -2446,21 +2505,21 @@ def _on_suggest_deck_prepared(
             )
             return
 
-        if (
-            rationale_id != 6 or editor is not None
-        ) and not force_overwrite:  # Skip dialog for automatic 'New Card' unless from editor or maintainer
-            result = get_commit_info(rationale_id, parent=parent_widget)
-            if result is None or result[0] is None:
-                aqt.utils.tooltip("Suggestion cancelled.", parent=parent_widget)
-                return
-            final_rationale_id, commit_text = result
-        elif force_overwrite:
-            final_rationale_id = 10  # Force 'Other' for maintainer overwrite
-            commit_text = ""
+        result = get_commit_info(
+            rationale_id, parent=parent_widget, auto_approve=default_auto_approve
+        )
+        live_add_window = _live_window(add_cards_window)
+        if live_add_window is not None:
+            _focus_first_field(live_add_window)
+        live_parent = live_add_window or QApplication.focusWidget() or mw
+        if result is None or result[0] is None:
+            aqt.utils.tooltip("Suggestion cancelled.", parent=live_parent)
+            return
+        final_rationale_id, commit_text, auto_approve = result
 
         # Step 2: Optimize Media (Background Op)
         op_optimize = QueryOp(
-            parent=parent_widget,
+            parent=live_parent,
             op=lambda col: _sync_optimize_media_and_update_refs(media_files),
             success=lambda result: _on_suggest_media_optimized(
                 result,
@@ -2470,6 +2529,7 @@ def _on_suggest_deck_prepared(
                 final_rationale_id,
                 commit_text,
                 editor,
+                auto_approve,
             ),
         )
         silent_on_new_cards = (
@@ -2480,11 +2540,12 @@ def _on_suggest_deck_prepared(
         op_optimize.run_in_background()
 
     except Exception as e:
+        err_parent = _live_window(parent_widget) or mw
         if isinstance(e, ApiConnectionError):
             aqt.utils.showWarning(
-                str(e), title="AnkiCollab - Connection Error", parent=parent_widget
+                str(e), title="AnkiCollab - Connection Error", parent=err_parent
             )
             return
         logger.error(f"Error in deck preparation callback: {e}")
         logger.error(traceback.format_exc())
-        show_exception(parent=parent_widget, exception=e)
+        show_exception(parent=err_parent, exception=e)

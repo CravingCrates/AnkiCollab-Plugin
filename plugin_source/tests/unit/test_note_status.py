@@ -460,7 +460,8 @@ class TestEditorButtons:
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", False)),
             patch(
-                "export_manager.get_commit_info", return_value=(6, "added new card")
+                "export_manager.get_commit_info",
+                return_value=(6, "added new card", False),
             ) as commit_info,
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._on_suggest_media_optimized") as optimized,
@@ -472,7 +473,7 @@ class TestEditorButtons:
 
         assert commit_info.call_args.args[0] == 6
         optimized.assert_called_once_with(
-            "opt", "deck", [], 7, 6, "added new card", editor
+            "opt", "deck", [], 7, 6, "added new card", editor, False
         )
 
     def test_unknown_status_resets_the_buttons(self, store):
@@ -659,9 +660,38 @@ class TestRefreshAndExportUpdates:
             ),
             patch("api_client.api_client.post_gzip", return_value=_response()),
         ):
-            export_manager._submit_deck_op(deck, 1, 10, "", [], {})
+            export_manager._submit_deck_op(deck, 1, 10, "", [], {}, auto_approve=True)
 
         assert store.status("n1", "deck1") is NoteStatus.ON_COLLAB
+
+    def test_a_suggestion_going_to_review_is_not_recorded(self, store, mw_mock):
+        mw_mock.col.decks.name.return_value = "Deck"
+        deck = SimpleNamespace(
+            notes=[SimpleNamespace(get_uuid=lambda: "n1")],
+            children=[],
+        )
+        store.mark_complete("deck1")
+        with (
+            patch.object(
+                note_status.CollabNoteStore,
+                "for_current_profile",
+                return_value=store,
+            ),
+            patch("export_manager.get_deck_hash_from_did", return_value="deck1"),
+            patch("export_manager.get_personal_tags", return_value=[]),
+            patch("export_manager.get_local_deck_from_hash", return_value="Deck"),
+            patch("export_manager.get_maintainer_data", return_value=("tok", True)),
+            patch("export_manager.deck_initializer"),
+            patch.object(
+                export_manager.Deck,
+                "default_json",
+                staticmethod(lambda _obj: {"name": "Deck"}),
+            ),
+            patch("api_client.api_client.post_gzip", return_value=_response()),
+        ):
+            export_manager._submit_deck_op(deck, 1, 10, "", [], {}, auto_approve=False)
+
+        assert store.status("n1", "deck1") is NoteStatus.NOT_ON_COLLAB
 
     def test_profile_changed_listener_triggers_refresh(self, store, mw_mock):
         with (

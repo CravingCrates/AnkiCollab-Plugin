@@ -598,8 +598,9 @@ def _migrate_auto_approve(directory: Path) -> None:
 
     Older versions stored this maintainer setting next to the credentials, so
     a failed token refresh -- which clears the credentials -- silently reset
-    it. It now lives in ``config.json`` under ``settings``. Idempotent: once
-    the key is gone from ``auth.json`` this is a no-op.
+    it. It was moved to ``config.json`` under ``settings`` (and is then moved
+    onto each deck entry by :func:`_migrate_global_auto_approve`). Idempotent:
+    once the key is gone from ``auth.json`` this is a no-op.
 
     Best-effort, like every other write during activation: leaving the value
     in the wrong file for one more run beats blocking the profile from opening.
@@ -627,6 +628,31 @@ def _migrate_auto_approve(directory: Path) -> None:
         _write_json(auth_path, auth, private=True)
     except OSError as exc:
         logger.warning("AnkiCollab: could not move auto_approve out of auth: %s", exc)
+
+
+def _migrate_global_auto_approve(directory: Path) -> None:
+    """Turn the old global ``auto_approve`` setting into a per-deck one.
+
+    Anyone who had it on keeps it on every deck they are subscribed to: the
+    server ignores it on decks they do not maintain, so nothing changes for
+    them. Decks subscribed to afterwards start off. Idempotent and best-effort,
+    like the migration above.
+    """
+    config_path = directory / CONFIG_FILE
+    config = _read_json(config_path)
+    settings = config.get("settings")
+    if not isinstance(settings, dict) or "auto_approve" not in settings:
+        return
+
+    if settings.pop("auto_approve"):
+        for key, details in config.items():
+            if key not in ("settings", "auth") and isinstance(details, dict):
+                details.setdefault("auto_approve", True)
+
+    try:
+        _write_json(config_path, config)
+    except OSError as exc:
+        logger.warning("AnkiCollab: could not make auto_approve per-deck: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -693,6 +719,7 @@ def _activate(profile_name: str) -> None:
     directory = profile_dir(profile_name)
     _run_legacy_migration(profile_name, directory)
     _migrate_auto_approve(directory)
+    _migrate_global_auto_approve(directory)
 
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -851,17 +878,24 @@ def get_value(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def get_auto_approve() -> bool:
-    """Whether outgoing changes are auto-approved (maintainer-only setting).
+def get_auto_approve(deck_hash: str) -> bool:
+    """Whether suggestions to this deck start with auto-approve ticked.
 
-    Stored in ``config.json`` under ``settings``, next to the other user
-    preferences, rather than with the credentials: a failed token refresh
-    clears the credentials and must not reset this.
+    Stored in ``config.json`` on the deck's entry, rather than with the
+    credentials: a failed token refresh clears the credentials and must not
+    reset this. Only maintainers are actually auto-approved; the server ignores
+    the request from anyone else.
     """
-    settings = get_config().get("settings")
-    if not isinstance(settings, dict):
+    if (
+        not isinstance(deck_hash, str)
+        or not deck_hash
+        or deck_hash in ("settings", "auth")
+    ):
         return False
-    return bool(settings.get("auto_approve", False))
+    details = get_config().get(deck_hash)
+    if not isinstance(details, dict):
+        return False
+    return bool(details.get("auto_approve", False))
 
 
 def set_value(key: str, value: Any) -> None:
