@@ -1267,7 +1267,7 @@ def show_global_settings_dialog(parent_dialog):
     pull_on_startup_cb.setStyleSheet(checkbox_style)
     pull_on_startup_cb.setChecked(bool(settings.get("pull_on_startup", False)))
     pull_on_startup_cb.setToolTip(
-        "Automatically check for AnkiCollab updates in the background when Anki opens"
+        "Automatically check for AnkiCollab updates in the background"
     )
 
     suspend_new_cards_cb = QCheckBox("Automatically suspend new Cards")

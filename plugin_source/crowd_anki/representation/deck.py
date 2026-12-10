@@ -13,6 +13,7 @@ from ..utils.constants import UUID_FIELD_NAME
 from ..utils.uuid import UuidFetcher
 from ...thread import sync_run_async
 from ...utils import get_logger, check_collection_or_abort, OperationAbortedError
+from ...var_defs import PREFIX_PROTECTED_FIELDS
 import uuid
 import re
 import copy
@@ -59,6 +60,47 @@ class DeckImportCancelled(Exception):
     Notetype changes have already been applied at that point (they are safe and
     idempotent); the import must still not be reported as successful.
     """
+
+
+def _strip_ankicollab_suffix(name: str) -> str:
+    return re.sub(r"\s?\(AnkiCollab\)(?:_\d+)?$", "", name)
+
+
+def _get_tag_protected_field_indices(
+    tags: Iterable[Any], flds: List[Dict[str, Any]]
+) -> set:
+    """Resolve field indices protected by AnkiCollab_Protect tags on a note."""
+    prefix_lower = f"{PREFIX_PROTECTED_FIELDS.lower()}::"
+    protected_names = []
+    for tag in tags:
+        if not isinstance(tag, str):
+            continue
+        stripped = tag.strip()
+        if not stripped.lower().startswith(prefix_lower):
+            continue
+        suffix = stripped[len(prefix_lower) :]
+        if not suffix:
+            continue
+        if suffix.lower() == "all":
+            return set(range(len(flds)))
+        protected_names.append(suffix)
+
+    if not protected_names:
+        return set()
+
+    protected_indices = set()
+    for i, field in enumerate(flds):
+        field_name = field.get("name", "")
+        field_lower = field_name.lower()
+        field_underscored = field_lower.replace(" ", "_")
+        if any(
+            name.lower() == field_lower
+            or name.lower() == field_underscored
+            or name.replace("_", " ").lower() == field_lower
+            for name in protected_names
+        ):
+            protected_indices.add(i)
+    return protected_indices
 
 
 class Deck(JsonSerializableAnkiDict):
@@ -188,6 +230,7 @@ class Deck(JsonSerializableAnkiDict):
             "models": [],
             "model_name_to_fields": {},  # Maps model names to protected field names
             "model_name_to_indices": {},  # Maps model names to protected field indices
+            "model_uuid_to_indices": {},  # Maps model UUIDs to protected field indices
         }
 
         if not deckHash:
@@ -201,26 +244,86 @@ class Deck(JsonSerializableAnkiDict):
             result["models"] = response.json()
 
             for model in result["models"]:
-                model_name = model["name"]
-                protected_field_names = [field["name"] for field in model["fields"]]
-                result["model_name_to_fields"][model_name] = protected_field_names
+                model_name = model.get("name", "")
+                model_guid = model.get("guid") or ""
+                protected_field_names = [
+                    field["name"]
+                    for field in model.get("fields", [])
+                    if "name" in field
+                ]
 
-                for note_model_uuid, note_model in self.metadata.models.items():  # type: ignore
-                    current_model_name = note_model.anki_dict["name"]
-                    if current_model_name == model_name:
-                        # Find indices of protected fields
-                        indices = []
-                        for i, field in enumerate(note_model.anki_dict["flds"]):
-                            if field["name"] in protected_field_names:
-                                indices.append(i)
-                        result["model_name_to_indices"][model_name] = indices
+                existing_fields = result["model_name_to_fields"].setdefault(
+                    model_name, []
+                )
+                for field_name in protected_field_names:
+                    if field_name not in existing_fields:
+                        existing_fields.append(field_name)
+
+                protected_field_names_lower = {
+                    name.lower() for name in protected_field_names
+                }
+
+                if self.metadata and self.metadata.models:
+                    for note_model_uuid, note_model in self.metadata.models.items():
+                        current_model_name = note_model.anki_dict.get("name", "")
+                        original_model_name = note_model.anki_dict.get(
+                            "original_name", ""
+                        )
+                        is_match = (
+                            (model_guid and note_model_uuid == model_guid)
+                            or (model_name and current_model_name == model_name)
+                            or (model_name and original_model_name == model_name)
+                            or (
+                                model_name
+                                and _strip_ankicollab_suffix(current_model_name)
+                                == model_name
+                            )
+                        )
+                        if not is_match:
+                            continue
+
+                        indices = [
+                            i
+                            for i, field in enumerate(
+                                note_model.anki_dict.get("flds", [])
+                            )
+                            if field.get("name", "").lower()
+                            in protected_field_names_lower
+                        ]
+
+                        for target_map, key in (
+                            (result["model_uuid_to_indices"], note_model_uuid),
+                            (result["model_name_to_indices"], current_model_name),
+                            (
+                                result["model_name_to_indices"],
+                                (
+                                    model_name
+                                    if model_name and model_name != current_model_name
+                                    else ""
+                                ),
+                            ),
+                        ):
+                            if not key:
+                                continue
+                            merged = set(target_map.get(key, []))
+                            merged.update(indices)
+                            target_map[key] = sorted(merged)
 
         return result
 
     def get_media_file_note_map(self, protected_fields, include_children=True):
         media_file_note_pairs = []
 
-        model_name_to_indices = protected_fields.get("model_name_to_indices", {})
+        model_name_to_indices = (
+            protected_fields.get("model_name_to_indices", {})
+            if isinstance(protected_fields, dict)
+            else {}
+        )
+        model_uuid_to_indices = (
+            protected_fields.get("model_uuid_to_indices", {})
+            if isinstance(protected_fields, dict)
+            else {}
+        )
 
         for note in self.notes:
             anki_object = note.anki_object
@@ -243,7 +346,24 @@ class Deck(JsonSerializableAnkiDict):
                 )
                 continue
 
-            protected_indices = model_name_to_indices.get(model_name, [])
+            protected_indices = set(model_uuid_to_indices.get(note.note_model_uuid, []))
+            protected_indices.update(model_name_to_indices.get(model_name, []))
+            original_model_name = note_model.anki_dict.get("original_name", "")
+            if original_model_name:
+                protected_indices.update(
+                    model_name_to_indices.get(original_model_name, [])
+                )
+            stripped_model_name = _strip_ankicollab_suffix(model_name)
+            if stripped_model_name != model_name:
+                protected_indices.update(
+                    model_name_to_indices.get(stripped_model_name, [])
+                )
+            protected_indices.update(
+                _get_tag_protected_field_indices(
+                    getattr(anki_object, "tags", None) or [],
+                    note_model.anki_dict.get("flds", []),
+                )
+            )
 
             # Process fields except protected ones
             for i in range(len(anki_object.fields)):

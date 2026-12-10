@@ -284,3 +284,69 @@ class TestNotetypeLifecycle:
 
         assert result["model_name_to_fields"] == {"Basic": ["Back"]}
         assert result["model_name_to_indices"] == {"Basic": [1]}
+        assert result["model_uuid_to_indices"] == {"m": [1]}
+
+    def test_protected_fields_matches_renamed_local_model_via_guid(self):
+        deck = _deck()
+        model = MagicMock(
+            anki_dict={
+                "name": "My Renamed Basic",
+                "flds": [{"name": "Front"}, {"name": "Extra"}],
+            }
+        )
+        deck.metadata = DeckMetadata(deck_configs={}, models={"guid-1": model})
+        response = MagicMock(status_code=200)
+        response.json.return_value = [
+            {"guid": "guid-1", "name": "Basic", "fields": [{"name": "Extra"}]}
+        ]
+
+        with patch("api_client.api_client") as client:
+            client.get.return_value = response
+            result = deck.get_protected_fields("hash")
+
+        assert result["model_uuid_to_indices"] == {"guid-1": [1]}
+        assert result["model_name_to_indices"]["My Renamed Basic"] == [1]
+        assert result["model_name_to_indices"]["Basic"] == [1]
+
+    def test_protected_fields_matches_ankicollab_suffix_without_guid(self):
+        deck = _deck()
+        model = MagicMock(
+            anki_dict={
+                "name": "Basic (AnkiCollab)_2",
+                "flds": [{"name": "Front"}, {"name": "Notes"}],
+            }
+        )
+        deck.metadata = DeckMetadata(deck_configs={}, models={"m": model})
+        response = MagicMock(status_code=200)
+        response.json.return_value = [{"name": "Basic", "fields": [{"name": "Notes"}]}]
+
+        with patch("api_client.api_client") as client:
+            client.get.return_value = response
+            result = deck.get_protected_fields("hash")
+
+        assert result["model_uuid_to_indices"] == {"m": [1]}
+        assert result["model_name_to_indices"]["Basic (AnkiCollab)_2"] == [1]
+        assert result["model_name_to_indices"]["Basic"] == [1]
+
+    def test_protected_fields_case_insensitive_and_merges_duplicate_entries(self):
+        deck = _deck()
+        model = MagicMock(
+            anki_dict={
+                "name": "Basic",
+                "flds": [{"name": "Front"}, {"name": "Notes"}, {"name": "Extra"}],
+            }
+        )
+        deck.metadata = DeckMetadata(deck_configs={}, models={"m": model})
+        response = MagicMock(status_code=200)
+        response.json.return_value = [
+            {"guid": "m", "name": "Basic", "fields": [{"name": "notes"}]},
+            {"guid": "m", "name": "Basic", "fields": [{"name": "EXTRA"}]},
+        ]
+
+        with patch("api_client.api_client") as client:
+            client.get.return_value = response
+            result = deck.get_protected_fields("hash")
+
+        assert result["model_name_to_fields"] == {"Basic": ["notes", "EXTRA"]}
+        assert result["model_name_to_indices"] == {"Basic": [1, 2]}
+        assert result["model_uuid_to_indices"] == {"m": [1, 2]}

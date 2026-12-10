@@ -37,7 +37,7 @@ from aqt.errors import show_exception
 from datetime import datetime, timezone
 import subprocess
 
-from typing import Callable, Tuple, Dict, List, Any, Optional, Set
+from typing import Callable, Iterable, Tuple, Dict, List, Any, Optional, Set
 import os
 
 from . import config_manager
@@ -57,7 +57,7 @@ from .crowd_anki.representation import deck_initializer
 from .crowd_anki.representation.deck import Deck
 
 from .auth_manager import auth_manager
-from .var_defs import DEFAULT_PROTECTED_TAGS
+from .var_defs import DEFAULT_PROTECTED_TAGS, PREFIX_PROTECTED_FIELDS
 
 from .utils import (
     get_deck_hash_from_did,
@@ -1020,6 +1020,19 @@ def _sync_handle_media_upload(
         }
 
 
+def _tags_to_strip_on_export(personal_tags: Iterable[str]) -> List[str]:
+    """Keep AnkiCollab_Protect tags in upload payloads so the backend can enforce field protection."""
+    protect_lower = PREFIX_PROTECTED_FIELDS.lower()
+    protect_sub_lower = f"{protect_lower}::"
+    return [
+        tag
+        for tag in personal_tags
+        if not (
+            tag.lower() == protect_lower or tag.lower().startswith(protect_sub_lower)
+        )
+    ]
+
+
 def _submit_deck_op(
     deck: Deck,
     did: int,
@@ -1044,7 +1057,7 @@ def _submit_deck_op(
             logger.warning(f"Deck refresh inside submission op failed; proceeding: {e}")
 
     # Always remove personal tags before serialization (must be after refresh if refresh occurred)
-    personal_tags = get_personal_tags(deckHash)
+    personal_tags = _tags_to_strip_on_export(get_personal_tags(deckHash))
     if personal_tags:
         deck_initializer.remove_tags_from_notes(deck, personal_tags)
 
@@ -2101,9 +2114,12 @@ def _create_deck_op(
         except Exception as e:
             logger.warning(f"Deck refresh inside create op failed; proceeding: {e}")
 
-    personal_tags = get_personal_tags(None)  # No hash, so just the global defautls
+    personal_tags = _tags_to_strip_on_export(
+        get_personal_tags(None)  # No hash, so just the global defautls
+    )
     # Always remove protected tags before serialization (must be after refresh if refresh occurred)
-    deck_initializer.remove_tags_from_notes(deck_repr, personal_tags)
+    if personal_tags:
+        deck_initializer.remove_tags_from_notes(deck_repr, personal_tags)
 
     deck_res = json.dumps(
         deck_repr,

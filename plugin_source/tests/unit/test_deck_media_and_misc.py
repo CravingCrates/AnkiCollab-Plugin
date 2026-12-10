@@ -44,10 +44,11 @@ def _note(anki_object, note_model_uuid="m1", uuid="n1"):
 class _MediaAnkiObject:
     """Minimal anki note exposing fields + joined_fields for media scans."""
 
-    def __init__(self, fields, mid=1):
+    def __init__(self, fields, mid=1, tags=None):
         self.fields = fields
         self.mid = mid
         self.id = 42
+        self.tags = list(tags) if tags is not None else []
 
     def joined_fields(self):
         return "\x1f".join(self.fields)
@@ -313,6 +314,127 @@ class TestGetMediaFileNoteMap:
             {"model_name_to_indices": {}}, include_children=False
         )
         assert result == []
+
+    def test_skips_media_in_tag_protected_field(self):
+        deck = self._setup()
+        deck.collection.media.files_in_str.side_effect = lambda mid, field: {
+            "front": ["a.mp3"],
+            "back": ["b.mp3"],
+        }[field]
+        n = _note(
+            _MediaAnkiObject(["front", "back"], tags=["AnkiCollab_Protect::Front"]),
+            "m1",
+            "n1",
+        )
+        deck.notes = [n]
+        result = deck.get_media_file_note_map(
+            {"model_name_to_indices": {}}, include_children=False
+        )
+        assert result == [("b.mp3", "n1")]
+
+    def test_skips_media_in_tag_protected_field_with_spaces_case_insensitive(self):
+        deck = _deck()
+        deck.collection = create_mock_collection()
+        model = make_notetype(
+            name="Basic",
+            fields=["Extra Info", "Back"],
+            model_uuid="m1",
+            model_id=1,
+        )
+        deck.metadata = DeckMetadata(models={"m1": NoteModel(model)}, deck_configs={})
+        deck.collection.media.files_in_str.side_effect = lambda mid, field: {
+            "extra": ["a.mp3"],
+            "back": ["b.mp3"],
+        }[field]
+        n = _note(
+            _MediaAnkiObject(
+                ["extra", "back"], tags=["ankicollab_protect::extra_info"]
+            ),
+            "m1",
+            "n1",
+        )
+        deck.notes = [n]
+        result = deck.get_media_file_note_map(
+            {"model_name_to_indices": {}}, include_children=False
+        )
+        assert result == [("b.mp3", "n1")]
+
+    def test_skips_all_media_when_protect_all_tag_present(self):
+        deck = self._setup()
+        deck.collection.media.files_in_str.side_effect = lambda mid, field: {
+            "front": ["a.mp3"],
+            "back": ["b.mp3"],
+        }[field]
+        n = _note(
+            _MediaAnkiObject(["front", "back"], tags=["AnkiCollab_Protect::All"]),
+            "m1",
+            "n1",
+        )
+        deck.notes = [n]
+        result = deck.get_media_file_note_map(
+            {"model_name_to_indices": {}}, include_children=False
+        )
+        assert result == []
+
+    def test_skips_media_in_maintainer_protected_field_matched_by_uuid(self):
+        deck = self._setup(model_name="Locally Renamed Model")
+        deck.collection.media.files_in_str.side_effect = lambda mid, field: {
+            "front": ["a.mp3"],
+            "back": ["b.mp3"],
+        }[field]
+        n = _note(_MediaAnkiObject(["front", "back"]), "m1", "n1")
+        deck.notes = [n]
+        protected = {
+            "model_name_to_indices": {},
+            "model_uuid_to_indices": {"m1": [0]},
+        }
+        result = deck.get_media_file_note_map(protected, include_children=False)
+        assert result == [("b.mp3", "n1")]
+
+    def test_skips_media_in_maintainer_protected_field_matched_by_suffix(self):
+        deck = self._setup(model_name="Basic (AnkiCollab)")
+        deck.collection.media.files_in_str.side_effect = lambda mid, field: {
+            "front": ["a.mp3"],
+            "back": ["b.mp3"],
+        }[field]
+        n = _note(_MediaAnkiObject(["front", "back"]), "m1", "n1")
+        deck.notes = [n]
+        protected = {
+            "model_name_to_indices": {"Basic": [1]},
+            "model_uuid_to_indices": {},
+        }
+        result = deck.get_media_file_note_map(protected, include_children=False)
+        assert result == [("a.mp3", "n1")]
+
+    def test_combines_maintainer_and_tag_protected_fields(self):
+        deck = _deck()
+        deck.collection = create_mock_collection()
+        model = make_notetype(
+            name="Basic",
+            fields=["Front", "Back", "Personal"],
+            model_uuid="m1",
+            model_id=1,
+        )
+        deck.metadata = DeckMetadata(models={"m1": NoteModel(model)}, deck_configs={})
+        deck.collection.media.files_in_str.side_effect = lambda mid, field: {
+            "front": ["front.png"],
+            "back": ["maintainer.png"],
+            "personal": ["user.png"],
+        }[field]
+        n = _note(
+            _MediaAnkiObject(
+                ["front", "back", "personal"], tags=["AnkiCollab_Protect::Personal"]
+            ),
+            "m1",
+            "n1",
+        )
+        deck.notes = [n]
+        protected = {
+            "model_name_to_indices": {"Basic": [1]},
+            "model_uuid_to_indices": {"m1": [1]},
+        }
+        result = deck.get_media_file_note_map(protected, include_children=False)
+        assert result == [("front.png", "n1")]
 
 
 # ──────────────────────────────────────────────────────────────────────

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 import types
 from typing import Any, Callable, Optional
 
@@ -29,15 +30,23 @@ _HOOK_MARKER = "_ankicollab_startup_sync_hook"
 _ORIG_ATTR = "_ankicollab_startup_sync_orig"
 _SKIPPED = object()
 
+DAILY_SYNC_INTERVAL_SECONDS: float = 24 * 60 * 60
+FAILURE_RETRY_BACKOFF_SECONDS: float = 15 * 60
+
 _lock = threading.RLock()
 _session_generation: int = 0
 _profile_closing: bool = False
+_active_profile_name: Optional[str] = None
 _attempted_profiles: set[str] = set()
 _pending_sync_hook: Optional[Callable[..., None]] = None
+_pending_scheduled_pull: Optional[tuple[int, str]] = None
 _ankiweb_sync_active: bool = False
 _collection_temporarily_closed: bool = False
 _pull_slot_owner: Optional[int] = None
 _next_pull_slot_token: int = 0
+_last_sync_check_at: dict[str, float] = {}
+_last_sync_failure_at: dict[str, float] = {}
+_self_addon_updated: bool = False
 _next_addon_check_id: int = 0
 _active_startup_addon_checks: set[int] = set()
 _awaiting_prompt_addon_checks: set[int] = set()
@@ -49,21 +58,28 @@ _installed_addon_update_hooks: list[tuple[Any, str, bool, Any, Any]] = []
 
 def reset_state() -> None:
     """Reset all module state and detach any pending sync hook (for tests)."""
-    global _session_generation, _profile_closing, _pending_sync_hook
+    global _session_generation, _profile_closing, _active_profile_name
+    global _pending_sync_hook, _pending_scheduled_pull
     global _ankiweb_sync_active, _collection_temporarily_closed
     global _pull_slot_owner, _next_pull_slot_token
     global _next_addon_check_id, _pending_post_addon_update_pull
+    global _self_addon_updated
     _detach_pending_sync_hook()
     _uninstall_addon_update_hooks()
     with _lock:
         _session_generation = 0
         _profile_closing = False
+        _active_profile_name = None
         _attempted_profiles.clear()
         _pending_sync_hook = None
+        _pending_scheduled_pull = None
         _ankiweb_sync_active = False
         _collection_temporarily_closed = False
         _pull_slot_owner = None
         _next_pull_slot_token = 0
+        _last_sync_check_at.clear()
+        _last_sync_failure_at.clear()
+        _self_addon_updated = False
         _next_addon_check_id = 0
         _active_startup_addon_checks.clear()
         _awaiting_prompt_addon_checks.clear()
@@ -108,6 +124,53 @@ def _hook_callbacks(hook_list: Any) -> list[Any]:
     return []
 
 
+def record_sync_check_completed(
+    profile_name: Optional[str] = None, *, now: Optional[float] = None
+) -> None:
+    """Record a completed AnkiCollab sync check for the given profile."""
+    target = (
+        profile_name
+        if profile_name is not None
+        else config_manager.current_profile_name()
+    )
+    if not isinstance(target, str) or not target:
+        return
+    ts = time.time() if now is None else now
+    with _lock:
+        _last_sync_check_at[target] = ts
+        _last_sync_failure_at.pop(target, None)
+
+
+def _record_sync_failure(
+    profile_name: Optional[str], *, now: Optional[float] = None
+) -> None:
+    """Record a transient/offline sync failure for backoff."""
+    if not isinstance(profile_name, str) or not profile_name:
+        return
+    ts = time.time() if now is None else now
+    with _lock:
+        _last_sync_failure_at[profile_name] = ts
+
+
+def _is_daily_sync_due_locked(profile_name: str, now: float) -> bool:
+    """Return True if daily sync is due for profile_name (caller holds _lock)."""
+    last_check = _last_sync_check_at.get(profile_name)
+    if last_check is not None:
+        if now < last_check:
+            _last_sync_check_at[profile_name] = now
+            return False
+        if (now - last_check) < DAILY_SYNC_INTERVAL_SECONDS:
+            return False
+    last_failure = _last_sync_failure_at.get(profile_name)
+    if last_failure is not None:
+        if now < last_failure:
+            _last_sync_failure_at[profile_name] = now
+            return False
+        if (now - last_failure) < FAILURE_RETRY_BACKOFF_SECONDS:
+            return False
+    return True
+
+
 def _on_ankiweb_sync_will_start(*_args: Any, **_kwargs: Any) -> None:
     global _ankiweb_sync_active
     with _lock:
@@ -118,6 +181,7 @@ def _on_ankiweb_sync_did_finish(*_args: Any, **_kwargs: Any) -> None:
     global _ankiweb_sync_active
     with _lock:
         _ankiweb_sync_active = False
+    _maybe_schedule_daily_post_ankiweb_pull()
 
 
 def _on_collection_will_temporarily_close(*_args: Any, **_kwargs: Any) -> None:
@@ -543,16 +607,18 @@ def _detach_pending_sync_hook() -> None:
 
 def on_profile_will_close() -> None:
     """Synchronously abort pending startup sync before Anki closes the profile."""
-    global _profile_closing, _session_generation, _ankiweb_sync_active
-    global _collection_temporarily_closed, _pull_slot_owner
-    global _pending_post_addon_update_pull
+    global _profile_closing, _active_profile_name, _session_generation
+    global _ankiweb_sync_active, _collection_temporarily_closed, _pull_slot_owner
+    global _pending_post_addon_update_pull, _pending_scheduled_pull
     with _lock:
         _profile_closing = True
+        _active_profile_name = None
         _session_generation += 1
         _ankiweb_sync_active = False
         _collection_temporarily_closed = False
         _pull_slot_owner = None
         _pending_post_addon_update_pull = None
+        _pending_scheduled_pull = None
     _detach_pending_sync_hook()
 
 
@@ -947,11 +1013,16 @@ def _start_startup_pull(
                 or not _is_collection_ready()
             ):
                 return
-            if result is None or result is _SKIPPED:
+            if result is _SKIPPED:
+                _record_sync_failure(expected_profile)
+                return
+            if result is None:
+                record_sync_check_completed(expected_profile)
                 return
 
             webresult, input_hash, _silent = result
             if webresult is None:
+                _record_sync_failure(expected_profile)
                 return
 
             with _lock:
@@ -966,10 +1037,12 @@ def _start_startup_pull(
                         )
                     except Exception:
                         pass
+                record_sync_check_completed(expected_profile)
                 return
 
             if not webresult:
                 import_manager.import_webresult((webresult, input_hash, True))
+                record_sync_check_completed(expected_profile)
                 return
 
             if not can_apply_startup_updates_now():
@@ -981,6 +1054,7 @@ def _start_startup_pull(
                     )
                 except Exception:
                     pass
+                record_sync_check_completed(expected_profile)
                 return
 
             pm = getattr(mw, "pm", None)
@@ -998,9 +1072,11 @@ def _start_startup_pull(
                     )
                 except Exception:
                     pass
+                record_sync_check_completed(expected_profile)
                 return
 
             import_manager.import_webresult((webresult, input_hash, True))
+            record_sync_check_completed(expected_profile)
         finally:
             release_pull_slot(slot_token)
 
@@ -1011,6 +1087,7 @@ def _start_startup_pull(
             or not _is_collection_ready()
         ):
             return
+        _record_sync_failure(expected_profile)
         if isinstance(
             exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
         ):
@@ -1037,6 +1114,7 @@ def _start_startup_pull(
         op.run_in_background()
     except Exception as exc:
         release_pull_slot(slot_token)
+        _record_sync_failure(expected_profile)
         logger.warning("Failed to launch startup auto-sync: %s", exc)
 
 
@@ -1068,14 +1146,95 @@ def _start_or_defer_startup_pull(
     )
 
 
+def _schedule_auto_pull(
+    expected_gen: int,
+    expected_profile: str,
+    require_ankiweb_clean: bool,
+) -> None:
+    """Schedule an auto-pull on the next main-thread event loop tick."""
+    global _pending_scheduled_pull
+    token = (expected_gen, expected_profile)
+    with _lock:
+        _pending_scheduled_pull = token
+
+    def _dispatch() -> None:
+        global _pending_scheduled_pull
+        with _lock:
+            if _pending_scheduled_pull == token:
+                _pending_scheduled_pull = None
+        _start_or_defer_startup_pull(
+            expected_gen, expected_profile, require_ankiweb_clean
+        )
+
+    try:
+        _schedule_on_next_tick(_dispatch)
+    except Exception:
+        with _lock:
+            if _pending_scheduled_pull == token:
+                _pending_scheduled_pull = None
+        raise
+
+
+def _maybe_schedule_daily_post_ankiweb_pull() -> None:
+    """Schedule a background pull after AnkiWeb sync when 24h have elapsed."""
+    with _lock:
+        if (
+            _profile_closing
+            or _self_addon_updated
+            or _pending_sync_hook is not None
+            or _pending_scheduled_pull is not None
+            or _pending_post_addon_update_pull is not None
+            or _pull_slot_owner is not None
+        ):
+            return
+        gen = _session_generation
+        profile_name = _active_profile_name
+
+    if not profile_name or not _is_session_current(gen, profile_name):
+        return
+    if bool(getattr(mw, "safeMode", False)) or bool(
+        getattr(mw, "restoring_backup", False)
+    ):
+        return
+    if not _is_pull_on_startup_enabled():
+        return
+    if not auth_manager.has_stored_token():
+        return
+    if not _has_subscribed_decks():
+        return
+    pm = getattr(mw, "pm", None)
+    if pm is None or not pm.sync_auth():
+        return
+
+    with _lock:
+        if (
+            _profile_closing
+            or _self_addon_updated
+            or _pending_sync_hook is not None
+            or _pending_scheduled_pull is not None
+            or _pending_post_addon_update_pull is not None
+            or _pull_slot_owner is not None
+            or _session_generation != gen
+            or _active_profile_name != profile_name
+        ):
+            return
+        if not _is_daily_sync_due_locked(profile_name, time.time()):
+            return
+        _attempted_profiles.add(profile_name)
+
+    _schedule_auto_pull(gen, profile_name, True)
+
+
 def _maybe_dispatch_pending_startup_pull(*, skip_reason: Optional[str] = None) -> None:
     """Dispatch deferred startup pull once no Anki add-on update flow is active."""
-    global _pending_post_addon_update_pull
+    global _pending_post_addon_update_pull, _self_addon_updated
     with _lock:
         if _is_addon_update_blocking():
             return
         pending = _pending_post_addon_update_pull
         _pending_post_addon_update_pull = None
+        if skip_reason:
+            _self_addon_updated = True
     if pending is None:
         return
     if skip_reason:
@@ -1084,21 +1243,21 @@ def _maybe_dispatch_pending_startup_pull(*, skip_reason: Optional[str] = None) -
     gen, profile_name, require_ankiweb_clean = pending
     if not _is_session_current(gen, profile_name):
         return
-    _schedule_on_next_tick(
-        lambda: _start_or_defer_startup_pull(gen, profile_name, require_ankiweb_clean)
-    )
+    _schedule_auto_pull(gen, profile_name, require_ankiweb_clean)
 
 
 def on_profile_opened() -> None:
     """Evaluate startup auto-sync preconditions and schedule check if eligible."""
-    global _profile_closing, _collection_temporarily_closed
-    global _session_generation, _pending_sync_hook
+    global _profile_closing, _active_profile_name, _collection_temporarily_closed
+    global _session_generation, _pending_sync_hook, _pending_scheduled_pull
 
     _detach_pending_sync_hook()
 
     with _lock:
         _profile_closing = False
+        _active_profile_name = None
         _collection_temporarily_closed = False
+        _pending_scheduled_pull = None
         _session_generation += 1
         gen = _session_generation
 
@@ -1107,6 +1266,9 @@ def on_profile_opened() -> None:
         return
 
     with _lock:
+        _active_profile_name = profile_name
+        if _self_addon_updated:
+            return
         if profile_name in _attempted_profiles:
             return
 
@@ -1156,9 +1318,7 @@ def on_profile_opened() -> None:
                 if profile_name in _attempted_profiles:
                     return
                 _attempted_profiles.add(profile_name)
-            _schedule_on_next_tick(
-                lambda: _start_or_defer_startup_pull(gen, profile_name, True)
-            )
+            _schedule_auto_pull(gen, profile_name, True)
 
         with _lock:
             _pending_sync_hook = _on_startup_sync_did_finish
@@ -1173,6 +1333,4 @@ def on_profile_opened() -> None:
 
     with _lock:
         _attempted_profiles.add(profile_name)
-    _schedule_on_next_tick(
-        lambda: _start_or_defer_startup_pull(gen, profile_name, False)
-    )
+    _schedule_auto_pull(gen, profile_name, False)

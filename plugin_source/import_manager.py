@@ -1510,6 +1510,14 @@ def handle_pull(input_hash, silent=False, validate_token=False):
     def _on_success(data):
         try:
             import_webresult(data)
+            if (
+                input_hash is None
+                and isinstance(data, tuple)
+                and len(data) >= 1
+                and data[0] is not None
+                and _can_notify()
+            ):
+                startup_sync.record_sync_check_completed(expected_profile)
         finally:
             startup_sync.release_pull_slot(slot_token)
 

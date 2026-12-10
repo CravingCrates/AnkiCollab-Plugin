@@ -11,6 +11,7 @@ import requests
 
 import config_manager
 import hooks
+import import_manager
 import startup_sync
 from api_client import ApiConnectionError
 from aqt.qt import QWidget
@@ -2197,3 +2198,426 @@ class TestAddonUpdateDialogCoordination:
 
             dlg._visible = False
             assert startup_sync.can_apply_startup_updates_now() is True
+
+
+class TestDailyPostAnkiWebSync:
+    """Tests for 24-hour post-AnkiWeb-sync pulls in long-running sessions."""
+
+    def _run_sync_cycle(self, mw_mock, fake_hooks, *, webresult=None):
+        """Fire sync_will_start -> sync_did_finish and execute the scheduled pull if launched."""
+        _SyncQueryOp.last_instance = None
+        if webresult is None:
+            webresult = []
+        mw_mock.col.sync_status.return_value = MagicMock(required=0)
+        with (
+            patch.object(
+                startup_sync.QTimer,
+                "singleShot",
+                side_effect=lambda _ms, fn: fn(),
+            ),
+            patch.object(startup_sync, "QueryOp", _SyncQueryOp),
+            patch.object(startup_sync, "point_version", return_value=240000),
+        ):
+            fake_hooks.sync_will_start()
+            fake_hooks.sync_did_finish()
+        op = _SyncQueryOp.last_instance
+        if op is None:
+            return None
+        with (
+            patch.object(
+                startup_sync.api_client,
+                "post_empty",
+                return_value=MagicMock(status_code=200, text="true"),
+            ),
+            patch.object(
+                startup_sync.import_manager,
+                "async_start_pull",
+                return_value=(webresult, None, True),
+            ) as async_pull,
+            patch.object(startup_sync.import_manager, "import_webresult") as imp,
+        ):
+            res = op.op(mw_mock.col)
+            op.success(res)
+        return op, async_pull, imp
+
+    def test_same_day_sync_does_not_retrigger_after_startup_pull(self, mw_mock):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+
+            # Initial startup pull completes at t = 1_000_000
+            res1 = self._run_sync_cycle(mw_mock, fake_hooks)
+            assert res1 is not None
+
+            # 12 hours later (< 24h): subsequent AnkiWeb sync must NOT trigger
+            now[0] += 12 * 3600
+            res2 = self._run_sync_cycle(mw_mock, fake_hooks)
+            assert res2 is None
+
+            # 23h59m later: still < 24h -> must NOT trigger
+            now[0] += (11 * 3600) + (59 * 60)
+            res3 = self._run_sync_cycle(mw_mock, fake_hooks)
+            assert res3 is None
+
+    def test_next_day_sync_after_24h_runs_background_pull_with_clean_check(
+        self, mw_mock
+    ):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # Simulate lid closed overnight -> 24h later user syncs AnkiWeb
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS
+            mw_mock.col.sync_status.reset_mock()
+            res2 = self._run_sync_cycle(mw_mock, fake_hooks)
+            assert res2 is not None
+            op2, async_pull2, imp2 = res2
+            assert op2.without_collection_called is True
+            assert op2.with_progress_calls == []
+            mw_mock.col.sync_status.assert_called_once_with("auth")
+            async_pull2.assert_called_once()
+            imp2.assert_called_once_with(([], None, True))
+
+            # Another sync 1 hour later must be suppressed again
+            now[0] += 3600
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+
+    def test_shutdown_ankiweb_sync_never_triggers_daily_pull(self, mw_mock):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS + 60
+            startup_sync.on_profile_will_close()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+
+    def test_manual_full_pull_resets_cooldown_but_single_deck_and_failed_do_not(
+        self, mw_mock
+    ):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        def _fake_handle_pull(input_hash, return_data):
+            _SyncQueryOp.last_instance = None
+            with (
+                patch.object(import_manager, "QueryOp", _SyncQueryOp),
+                patch.object(import_manager, "point_version", return_value=240000),
+                patch.object(import_manager, "import_webresult"),
+            ):
+                import_manager.handle_pull(input_hash, silent=True)
+                op = _SyncQueryOp.last_instance
+                assert op is not None
+                op.success(return_data)
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # Advance 25 hours so daily sync would be due
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS + 3600
+
+            # Single-deck pull (input_hash != None) must NOT reset cooldown
+            _fake_handle_pull("new_deck_hash", ([], "new_deck_hash", True))
+            # Failed manual full pull (webresult is None) must NOT reset cooldown
+            _fake_handle_pull(None, (None, None, False))
+
+            # Successful manual full pull DOES reset cooldown
+            _fake_handle_pull(None, ([], None, False))
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+
+            # Without manual full pull: verify single-deck/failed pull really didn't block
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS + 3600
+            _fake_handle_pull("new_deck_hash", ([], "new_deck_hash", True))
+            _fake_handle_pull(None, (None, None, False))
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+    @pytest.mark.parametrize(
+        "failure_kind",
+        ["sync_status_raises", "sync_status_full", "pull_returns_none", "op_failure"],
+    )
+    def test_transient_or_offline_failure_uses_15m_backoff_not_24h(
+        self, mw_mock, failure_kind
+    ):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # 24h later -> daily sync becomes due, then fails transiently
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS
+            _SyncQueryOp.last_instance = None
+            with (
+                patch.object(
+                    startup_sync.QTimer,
+                    "singleShot",
+                    side_effect=lambda _ms, fn: fn(),
+                ),
+                patch.object(startup_sync, "QueryOp", _SyncQueryOp),
+                patch.object(startup_sync, "point_version", return_value=240000),
+            ):
+                fake_hooks.sync_will_start()
+                fake_hooks.sync_did_finish()
+
+            op = _SyncQueryOp.last_instance
+            assert op is not None
+            if failure_kind == "sync_status_raises":
+                mw_mock.col.sync_status.side_effect = RuntimeError("offline")
+                op.success(op.op(mw_mock.col))
+                mw_mock.col.sync_status.side_effect = None
+            elif failure_kind == "sync_status_full":
+                mw_mock.col.sync_status.return_value = MagicMock(required=2)
+                op.success(op.op(mw_mock.col))
+            elif failure_kind == "pull_returns_none":
+                mw_mock.col.sync_status.return_value = MagicMock(required=0)
+                with (
+                    patch.object(
+                        startup_sync.api_client,
+                        "post_empty",
+                        return_value=MagicMock(status_code=200, text="true"),
+                    ),
+                    patch.object(
+                        startup_sync.import_manager,
+                        "async_start_pull",
+                        return_value=(None, None, True),
+                    ),
+                ):
+                    op.success(op.op(mw_mock.col))
+            else:
+                op.failure_cb(requests.exceptions.ConnectionError("offline"))
+
+            # Within 15-minute backoff -> skipped
+            now[0] += 5 * 60
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+
+            # Past 15-minute backoff (still < 24h since failure!) -> retries and succeeds
+            now[0] += startup_sync.FAILURE_RETRY_BACKOFF_SECONDS
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+    def test_backwards_clock_jump_clamps_without_stalling(self, mw_mock):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # Clock jumps backwards by 2 days -> clamps check timestamp to 800_000, skips
+            now[0] = 800_000.0
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            assert startup_sync._last_sync_check_at["TestProfile"] == 800_000.0
+
+            # 24h after clamped time (would still be < original 1_000_000!) -> due
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # Also verify failure timestamp clamp when last_failure is in the future
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS
+            startup_sync._record_sync_failure("TestProfile", now=now[0] + 5000.0)
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            assert startup_sync._last_sync_failure_at["TestProfile"] == now[0]
+            now[0] += startup_sync.FAILURE_RETRY_BACKOFF_SECONDS
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+    def test_safety_guards_prevent_daily_pull(self, mw_mock):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS + 10
+
+            # 1. pull_on_startup disabled
+            cfg = config_manager.get_stored_config()
+            cfg["settings"]["pull_on_startup"] = False
+            config_manager.write_config(cfg)
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            cfg["settings"]["pull_on_startup"] = True
+            config_manager.write_config(cfg)
+
+            # 2. No stored token
+            config_manager.clear_auth()
+            startup_sync.auth_manager._load_auth_data()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            config_manager.write_auth({"token": "tok-123", "refresh_token": "ref-123"})
+            startup_sync.auth_manager._load_auth_data()
+
+            # 3. Zero subscriptions
+            config_manager.write_config({"settings": {"pull_on_startup": True}})
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            config_manager.write_config(
+                {
+                    "settings": {"pull_on_startup": True},
+                    "deck_hash_1": {"deckId": 1, "timestamp": "2025-01-01 00:00:00"},
+                }
+            )
+
+            # 4. safeMode / restoring_backup
+            mw_mock.safeMode = True
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            mw_mock.safeMode = False
+            mw_mock.restoring_backup = True
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            mw_mock.restoring_backup = False
+
+            # 5. No AnkiWeb sync_auth
+            mw_mock.pm.sync_auth.return_value = None
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            mw_mock.pm.sync_auth.return_value = "auth"
+
+            # 6. Pull slot already held
+            tok = startup_sync.acquire_pull_slot()
+            assert tok is not None
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            startup_sync.release_pull_slot(tok)
+
+            # 7. Pending post-addon-update pull
+            startup_sync._pending_post_addon_update_pull = (1, "TestProfile", True)
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            startup_sync._pending_post_addon_update_pull = None
+
+            # 8. Self add-on updated
+            startup_sync._self_addon_updated = True
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+            startup_sync._self_addon_updated = False
+
+            # Now all guards clear -> runs cleanly
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+    def test_case_a_manual_ankiweb_sync_triggers_once_per_24h(self, mw_mock):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=False)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            # No one-shot startup hook attached when auto_sync=False
+            assert len(fake_hooks.sync_did_finish._hooks) == 1
+
+            # User manually clicks Sync -> triggers AnkiCollab pull once
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # Same-day manual Sync -> skipped
+            now[0] += 3600
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+
+            # Next-day manual Sync -> triggers again
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+    def test_multi_profile_isolation_and_switch_back_after_24h(self, mw_mock):
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+
+            # ProfileA opens and completes startup pull
+            _setup_ready_profile(
+                mw_mock, profile_name="ProfileA", sync_auth="auth", auto_sync=True
+            )
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # Switch to ProfileB immediately -> ProfileA's cooldown does not block ProfileB
+            startup_sync.on_profile_will_close()
+            _setup_ready_profile(
+                mw_mock, profile_name="ProfileB", sync_auth="auth", auto_sync=True
+            )
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # Switch back to ProfileA same day -> skipped
+            startup_sync.on_profile_will_close()
+            _setup_ready_profile(
+                mw_mock, profile_name="ProfileA", sync_auth="auth", auto_sync=True
+            )
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+
+            # 24h later while still on ProfileA -> triggers on ProfileA's sync_did_finish
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+    def test_reviewing_during_daily_pull_shows_tooltip_and_sets_cooldown(self, mw_mock):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        now = [1_000_000.0]
+
+        with (
+            patch.object(startup_sync, "gui_hooks", fake_hooks),
+            patch.object(startup_sync.time, "time", side_effect=lambda: now[0]),
+        ):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is not None
+
+            # 24h later user syncs and immediately enters review before pull finishes
+            now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS
+            mw_mock.state = "review"
+            with patch.object(startup_sync.aqt.utils, "tooltip") as tooltip:
+                res2 = self._run_sync_cycle(
+                    mw_mock, fake_hooks, webresult=[{"deck_hash": "h1"}]
+                )
+            assert res2 is not None
+            _op2, _pull2, imp2 = res2
+            imp2.assert_not_called()
+            tooltip.assert_called_once()
+
+            # Same-day subsequent sync does not spam the tooltip
+            now[0] += 600
+            mw_mock.state = "deckBrowser"
+            assert self._run_sync_cycle(mw_mock, fake_hooks) is None

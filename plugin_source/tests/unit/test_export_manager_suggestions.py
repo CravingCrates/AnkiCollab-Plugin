@@ -23,13 +23,18 @@ import requests
 
 import export_manager
 from export_manager import (
+    _create_deck_op,
     _on_suggest_deck_prepared,
+    _prepare_deck_for_suggestion,
     _submit_deck_op,
+    _sync_optimize_media_and_update_refs,
+    _tags_to_strip_on_export,
     start_suggest_missing_media,
     suggest_notes,
 )
-from utils import OperationAbortedError
+from utils import OperationAbortedError, get_personal_tags
 from crowd_anki.representation.deck import Deck, DeckMetadata
+from crowd_anki.representation.note import Note
 
 
 def _enter(patchers):
@@ -928,3 +933,181 @@ class TestStartSuggestMissingMedia:
             show_info.assert_called_once()
             assert "No missing media files to upload." in show_info.call_args[0][0]
             query_op.assert_not_called()
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Protect-tag preservation on upload
+# ──────────────────────────────────────────────────────────────────────
+
+
+class _SerializableAnkiNote:
+    def __init__(self, guid, fields, tags):
+        self.id = 1
+        self.guid = guid
+        self.fields = list(fields)
+        self.tags = list(tags)
+
+
+def _deck_with_note(mw_mock, tags):
+    deck = _deck(mw_mock)
+    note = Note(
+        anki_note=_SerializableAnkiNote(
+            guid="note-guid-1",
+            fields=["Front value", "Back value"],
+            tags=tags,
+        )
+    )
+    note.note_model_uuid = "model-uuid-1"
+    deck.notes = [note]
+    return deck
+
+
+class TestProtectTagsPreservedOnUpload:
+    def test_tags_to_strip_on_export_excludes_protect_prefix(self):
+        tags = [
+            "leech",
+            "marked",
+            "AnkiCollab_Personal",
+            "AnkiCollab_Protect",
+            "ankicollab_protect",
+            "AnkiCollab_Protect::Front",
+            "custom_tag",
+        ]
+        assert _tags_to_strip_on_export(tags) == [
+            "leech",
+            "marked",
+            "AnkiCollab_Personal",
+            "custom_tag",
+        ]
+
+    @pytest.mark.parametrize(
+        "protect_tag",
+        [
+            "AnkiCollab_Protect::Front",
+            "AnkiCollab_Protect::All",
+            "AnkiCollab_Protect::Tags",
+        ],
+    )
+    def test_submit_deck_op_keeps_protect_tags_and_strips_personal_tags(
+        self, mw_mock, protect_tag
+    ):
+        import json
+
+        mw_mock.col.decks.name.return_value = "Parent"
+        deck = _deck_with_note(
+            mw_mock,
+            tags=["topic", "leech", "AnkiCollab_Personal::Mine", protect_tag],
+        )
+        with (
+            patch("export_manager.get_deck_hash_from_did", return_value="h1"),
+            patch(
+                "export_manager.get_personal_tags",
+                side_effect=lambda h: get_personal_tags(h),
+            ),
+            patch("export_manager.config_manager.get_stored_config", return_value={}),
+            patch("export_manager.get_local_deck_from_hash", return_value="Parent"),
+            patch("export_manager.get_maintainer_data", return_value=("tok", False)),
+            patch("api_client.api_client.post_gzip", return_value=_resp()) as post,
+        ):
+            _submit_deck_op(deck, 1, 5, "commit", [], {})
+
+        payload = post.call_args.args[1]
+        sent_tags = json.loads(payload["deck"])["notes"][0]["tags"]
+        assert protect_tag in sent_tags
+        assert "topic" in sent_tags
+        assert "leech" not in sent_tags
+        assert "AnkiCollab_Personal::Mine" not in sent_tags
+
+    def test_create_deck_op_keeps_protect_tags_and_strips_personal_tags(self, mw_mock):
+        import json
+
+        deck = _deck_with_note(
+            mw_mock,
+            tags=[
+                "topic",
+                "leech",
+                "AnkiCollab_Personal::Mine",
+                "AnkiCollab_Protect::Front",
+            ],
+        )
+        with (
+            patch(
+                "export_manager.get_personal_tags",
+                side_effect=lambda h: get_personal_tags(h),
+            ),
+            patch("export_manager.config_manager.get_stored_config", return_value={}),
+            patch(
+                "api_client.api_client.post_gzip",
+                return_value=_resp(json_payload={"status": 0}),
+            ) as post,
+        ):
+            _create_deck_op(deck)
+
+        payload = post.call_args.args[1]
+        sent_tags = json.loads(payload["deck"])["notes"][0]["tags"]
+        assert "AnkiCollab_Protect::Front" in sent_tags
+        assert "topic" in sent_tags
+        assert "leech" not in sent_tags
+        assert "AnkiCollab_Personal::Mine" not in sent_tags
+
+    def test_protected_field_media_skips_optimization_and_upload(self, mw_mock):
+        from crowd_anki.representation.note_model import NoteModel
+        from tests.conftest import make_notetype
+
+        nt = make_notetype(
+            name="Basic",
+            fields=["Front", "MaintainerProtected", "UserProtected"],
+            model_uuid="model-uuid-1",
+            model_id=10,
+        )
+        deck = _deck(mw_mock)
+        deck.metadata = DeckMetadata(
+            models={"model-uuid-1": NoteModel(nt)}, deck_configs={}
+        )
+        anki_note = _SerializableAnkiNote(
+            guid="note-guid-1",
+            fields=["plain text", '<img src="secret1.png">', '<img src="secret2.png">'],
+            tags=["AnkiCollab_Protect::UserProtected"],
+        )
+        anki_note.mid = 10
+        note = Note(anki_note=anki_note)
+        note.note_model_uuid = "model-uuid-1"
+        deck.notes = [note]
+
+        mw_mock.col.decks.name.return_value = "Parent"
+        mw_mock.col.media.files_in_str.side_effect = lambda mid, field: (
+            ["secret1.png"]
+            if "secret1.png" in field
+            else (["secret2.png"] if "secret2.png" in field else [])
+        )
+
+        response = _resp(
+            json_payload=[
+                {
+                    "guid": "model-uuid-1",
+                    "name": "Basic",
+                    "fields": [{"name": "MaintainerProtected"}],
+                }
+            ]
+        )
+
+        with (
+            patch("export_manager.disambiguate_note_model_uuids"),
+            patch("export_manager.deck_initializer.from_collection", return_value=deck),
+            patch("export_manager.deck_initializer.trim_empty_children"),
+            patch("export_manager.NoteSorter"),
+            patch("api_client.api_client.get", return_value=response),
+            patch("export_manager.main.media_manager.optimize_media_for_upload") as opt,
+        ):
+            _prepared_deck, media_files = _prepare_deck_for_suggestion(
+                did=1, nids=[1], deckHash="h1"
+            )
+            assert media_files == []
+
+            filename_mapping, files_info, file_paths = (
+                _sync_optimize_media_and_update_refs(media_files)
+            )
+            assert filename_mapping == {}
+            assert files_info == []
+            assert file_paths == {}
+            opt.assert_not_called()
