@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import platform
 import logging
@@ -55,26 +56,56 @@ def _normpath(path: str) -> str:
 
 SENSITIVE_KEYS = {
     "token",
+    "access_token",
+    "auth_token",
     "refresh_token",
     "user_hash",
     "authorization",
+    "bearer",
+    "jwt",
     "cookie",
     "set-cookie",
     "password",
     "secret",
     "api_key",
     "apikey",
+    "x-api-key",
     "key",
     "session",
+    "email",
+    "username",
     "remote_addr",
     "ip",
     "ip_address",
     "client_ip",
 }
 
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
+_URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+:[^/@\s]+@")
+_WIN_USER_PATH_RE = re.compile(r"([A-Za-z]:\\Users\\)[^\\\s\"']+")
+_POSIX_USER_PATH_RE = re.compile(r"(/(?:Users|home)/)[^/\s\"']+")
+
+
+def _scrub_str(text: str) -> str:
+    text = _BEARER_RE.sub("Bearer [redacted]", text)
+    text = _URL_CREDS_RE.sub(r"\1[redacted]@", text)
+    text = _WIN_USER_PATH_RE.sub(r"\1[user]", text)
+    text = _POSIX_USER_PATH_RE.sub(r"\1[user]", text)
+    return text
+
+
+def _is_under_root(path: str, root: str) -> bool:
+    norm_path = _normpath(path)
+    norm_root = _normpath(root).rstrip(os.sep)
+    if not norm_path or not norm_root:
+        return False
+    return norm_path == norm_root or norm_path.startswith(norm_root + os.sep)
+
 
 def _scrub(obj: Any) -> Any:
     try:
+        if isinstance(obj, str):
+            return _scrub_str(obj)
         if isinstance(obj, dict):
             return {
                 k: ("[redacted]" if str(k).lower() in SENSITIVE_KEYS else _scrub(v))
@@ -82,6 +113,8 @@ def _scrub(obj: Any) -> Any:
             }
         if isinstance(obj, list):
             return [_scrub(x) for x in obj]
+        if isinstance(obj, tuple):
+            return tuple(_scrub(x) for x in obj)
     except Exception:
         pass
     return obj
@@ -213,8 +246,6 @@ def capture_media_message(
 
 
 def _event_has_our_frame(event: Dict[str, Any], addon_root: str) -> bool:
-    root = _normpath(addon_root)
-
     def frames_from_exc() -> Any:
         exc = event.get("exception") or {}
         values = exc.get("values") or []
@@ -233,14 +264,14 @@ def _event_has_our_frame(event: Dict[str, Any], addon_root: str) -> bool:
             for fr in frames:
                 yield fr
 
+    pkg_prefix = __name__.split(".")[0]
     for fr in list(frames_from_exc()) + list(frames_from_threads()):
         abs_path = fr.get("abs_path") or fr.get("filename") or ""
-        if abs_path:
-            if _normpath(abs_path).startswith(root):
-                return True
+        if abs_path and _is_under_root(abs_path, addon_root):
+            return True
         # Fallback: module heuristic
         module = fr.get("module") or ""
-        if module.startswith(__name__.split(".")[0]):
+        if module == pkg_prefix or module.startswith(pkg_prefix + "."):
             return True
     return False
 
@@ -291,8 +322,6 @@ def _before_send_factory(addon_root: str):
 
 
 def _before_breadcrumb_factory(addon_root: str):
-    root = _normpath(addon_root)
-
     def before_breadcrumb(crumb: Dict[str, Any], hint: Optional[Dict[str, Any]] = None):
         """Keep only breadcrumbs that originate from this add-on.
 
@@ -305,9 +334,11 @@ def _before_breadcrumb_factory(addon_root: str):
             log_record = (hint or {}).get("log_record")
             if log_record is not None:
                 path = getattr(log_record, "pathname", "") or ""
-                if path and _normpath(path).startswith(root):
+                if path and _is_under_root(path, addon_root):
                     if isinstance(crumb.get("data"), dict):
                         crumb["data"] = _scrub(crumb.get("data"))
+                    if isinstance(crumb.get("message"), str):
+                        crumb["message"] = _scrub_str(crumb["message"])
                     return crumb
                 return None
 

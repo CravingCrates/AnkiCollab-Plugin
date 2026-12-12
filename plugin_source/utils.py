@@ -237,7 +237,7 @@ def get_did_from_hash(given_deck_hash):
     decks = DeckManager()
     details = decks.get_by_hash(given_deck_hash)
 
-    return details and details.get("deckId")
+    return details.get("deckId") if isinstance(details, dict) else None
 
 
 def get_local_deck_from_hash(input_hash):
@@ -429,24 +429,24 @@ def get_noteids_from_uuids(logger, guids):
         return []
 
     noteids = []
-    try:
-        batch_size = 1000
-        for i in range(0, len(guids), batch_size):
-            batch = guids[i : i + batch_size]
-            placeholders = ",".join(["?" for _ in batch])
-            query = f"SELECT id FROM notes WHERE guid IN ({placeholders})"
+    batch_size = 1000
+    for i in range(0, len(guids), batch_size):
+        batch = guids[i : i + batch_size]
+        placeholders = ",".join(["?" for _ in batch])
+        query = f"SELECT id FROM notes WHERE guid IN ({placeholders})"
+        try:
             noteids.extend(mw.col.db.list(query, *batch))  # type: ignore
-    except Exception as e:
-        logger.error(
-            f"Error getting note IDs from GUIDs using prepared statements: {e}"
-        )
-        for guid in guids:
-            try:
-                note_id = mw.col.db.scalar("SELECT id FROM notes WHERE guid = ?", guid)  # type: ignore
-                if note_id:
-                    noteids.append(note_id)
-            except Exception as e2:
-                logger.error(f"Error getting note ID for GUID {guid}: {e2}")
+        except Exception as e:
+            logger.error(
+                f"Error getting note IDs from GUIDs using prepared statements: {e}"
+            )
+            for guid in batch:
+                try:
+                    note_id = mw.col.db.scalar("SELECT id FROM notes WHERE guid = ?", guid)  # type: ignore
+                    if note_id:
+                        noteids.append(note_id)
+                except Exception as e2:
+                    logger.error(f"Error getting note ID for GUID {guid}: {e2}")
     return noteids
 
 
@@ -459,23 +459,23 @@ def get_guids_from_noteids(logger, nids):
         return []
 
     guids = []
-    try:
-        batch_size = 1000
-        for i in range(0, len(nids), batch_size):
-            batch = nids[i : i + batch_size]
-            placeholders = ",".join(["?" for _ in batch])
-            query = f"SELECT guid FROM notes WHERE id IN ({placeholders})"
+    batch_size = 1000
+    for i in range(0, len(nids), batch_size):
+        batch = nids[i : i + batch_size]
+        placeholders = ",".join(["?" for _ in batch])
+        query = f"SELECT guid FROM notes WHERE id IN ({placeholders})"
+        try:
             guids.extend(database.list(query, *batch))
-    except Exception as e:
-        logger.error(
-            f"Error getting GUIDs from note IDs using prepared statements: {e}"
-        )
-        query = "SELECT guid FROM notes WHERE id = ?"
-        for nid in nids:
-            try:
-                guid = database.scalar(query, nid)
-                if guid:
-                    guids.append(guid)
-            except Exception as e2:
-                logger.error(f"Error getting GUID for note ID {nid}: {e2}")
+        except Exception as e:
+            logger.error(
+                f"Error getting GUIDs from note IDs using prepared statements: {e}"
+            )
+            single_query = "SELECT guid FROM notes WHERE id = ?"
+            for nid in batch:
+                try:
+                    guid = database.scalar(single_query, nid)
+                    if guid:
+                        guids.append(guid)
+                except Exception as e2:
+                    logger.error(f"Error getting GUID for note ID {nid}: {e2}")
     return guids

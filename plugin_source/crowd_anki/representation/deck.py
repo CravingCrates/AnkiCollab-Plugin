@@ -62,6 +62,25 @@ class DeckImportCancelled(Exception):
     """
 
 
+def _is_safe_media_filename(filename: str) -> bool:
+    return (
+        bool(filename)
+        and filename not in (".", "..")
+        and ".." not in filename
+        and "/" not in filename
+        and "\\" not in filename
+        and "\x00" not in filename
+        and filename == os.path.basename(filename)
+    )
+
+
+def _is_valid_positive_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+_SAFE_ANKI_NOTE_ATTRS = ("guid", "fields", "tags", "flags", "data")
+
+
 def _strip_ankicollab_suffix(name: str) -> str:
     return re.sub(r"\s?\(AnkiCollab\)(?:_\d+)?$", "", name)
 
@@ -372,8 +391,8 @@ class Deck(JsonSerializableAnkiDict):
                 field = anki_object.fields[i]
 
                 for media_file in self.collection.media.files_in_str(anki_object.mid, field):  # type: ignore
-                    # Skip files in subdirs
-                    if media_file != os.path.basename(media_file):
+                    # Skip files in subdirs or traversal/empty names
+                    if not _is_safe_media_filename(media_file):
                         continue
                     media_file_note_pairs.append((media_file, note.get_uuid()))
 
@@ -921,22 +940,39 @@ class Deck(JsonSerializableAnkiDict):
             )
 
             # Phase 1: Handle duplicate detection and merging
-            success &= self._handle_notetype_duplicates(collection, failed_operations)
-            logger.info("Notetype duplicates handled, proceeding with creation/update")
+            if not self._handle_notetype_duplicates(collection, failed_operations):
+                success = False
+            else:
+                logger.info(
+                    "Notetype duplicates handled, proceeding with creation/update"
+                )
 
-            # Phase 2: Create/update all notetypes
-            success &= self._create_and_update_notetypes(collection, failed_operations)
-            logger.info(
-                "Notetypes created/updated, proceeding with existing note type changes"
-            )
+                # Phase 2: Create/update all notetypes
+                if not self._create_and_update_notetypes(collection, failed_operations):
+                    success = False
+                else:
+                    logger.info(
+                        "Notetypes created/updated, proceeding with existing note type changes"
+                    )
 
-            # Phase 3: Change notetypes of existing notes
-            success &= self._change_existing_note_types(collection, failed_operations)
-            logger.info("Existing note types changed, proceeding with final validation")
+                    # Phase 3: Change notetypes of existing notes
+                    if not self._change_existing_note_types(
+                        collection, failed_operations
+                    ):
+                        success = False
+                    else:
+                        logger.info(
+                            "Existing note types changed, proceeding with final validation"
+                        )
 
-            # Phase 4: Clean up and validate
-            success &= self._validate_notetype_operations(collection, failed_operations)
-            logger.info("Notetype operations completed, validating final state")
+                        # Phase 4: Clean up and validate
+                        if not self._validate_notetype_operations(
+                            collection, failed_operations
+                        ):
+                            success = False
+                        logger.info(
+                            "Notetype operations completed, validating final state"
+                        )
 
             if failed_operations:
                 logger.warning(f"Some notetype operations failed: {failed_operations}")
@@ -1290,7 +1326,7 @@ class Deck(JsonSerializableAnkiDict):
                 failed_operations.extend(problem_notes)
                 success = False
 
-            if not problem_notes:
+            if note_type_changes:
                 self._preserve_local_fields_for_related_migrations(
                     collection, all_local_models, note_type_changes
                 )
@@ -1923,10 +1959,8 @@ class Deck(JsonSerializableAnkiDict):
             )
 
             if media_files:
-                # Path traversal protection: only allow basenames without directory separators
-                media_files = [
-                    f for f in media_files if f == os.path.basename(f) and ".." not in f
-                ]
+                # Path traversal protection: only allow safe basenames without directory separators
+                media_files = [f for f in media_files if _is_safe_media_filename(f)]
                 # Check which files actually need downloading
                 dir_path = collection.media.dir()
                 missing_files = [
@@ -2481,11 +2515,18 @@ class Deck(JsonSerializableAnkiDict):
             # Store original ID for new notes before removing it
             # For existing notes we must never overwrite the current Anki note ID
             if is_new and "id" in note.anki_object_dict:
-                note._original_id = note.anki_object_dict["id"]
+                raw_id = note.anki_object_dict["id"]
+                if _is_valid_positive_int(raw_id):
+                    note._original_id = raw_id
                 note.anki_object_dict.pop("id", None)
             elif "id" in note.anki_object_dict:
                 note.anki_object_dict.pop("id", None)
-            note.anki_object.__dict__.update(note.anki_object_dict)
+            safe_note_attrs = {
+                key: value
+                for key, value in note.anki_object_dict.items()
+                if key in _SAFE_ANKI_NOTE_ATTRS
+            }
+            note.anki_object.__dict__.update(safe_note_attrs)
 
             model_id = note_model.anki_dict.get("id")
             if model_id is None or model_id == 0:
@@ -2506,15 +2547,20 @@ class Deck(JsonSerializableAnkiDict):
             note.anki_object.mid = model_id
             note.anki_object.mod = int_time
 
+        processed = []
         try:
             # Try batch processing first
             for note in notes_batch:
                 process_single_note(note)
+                processed.append(note)
         except Exception as e:
             note_type = "new" if is_new else "update"
             logger.warning(f"Error in batch processing {note_type} notes: {e}")
-            processed = []
-            for note in notes_batch:
+            failed_note = notes_batch[len(processed)]
+            logger.warning(
+                f"Error processing individual {note_type} note {failed_note.get_uuid()}: {e}"
+            )
+            for note in notes_batch[len(processed) + 1 :]:
                 try:
                     process_single_note(note)
                     processed.append(note)
@@ -2535,10 +2581,14 @@ class Deck(JsonSerializableAnkiDict):
         notes_with_original_ids = [
             note
             for note in notes
-            if hasattr(note, "_original_id") and note._original_id
+            if hasattr(note, "_original_id")
+            and _is_valid_positive_int(note._original_id)
         ]
 
         if not notes_with_original_ids:
+            for note in notes:
+                if hasattr(note, "_original_id"):
+                    delattr(note, "_original_id")
             logger.debug("No notes with original IDs to restore")
             return
 
@@ -2606,31 +2656,48 @@ class Deck(JsonSerializableAnkiDict):
                     f"Restoring original creation timestamps for {len(safe_notes)} notes ({len(conflicted_notes)} skipped for safety)"
                 )
 
-                for i in range(0, len(safe_notes), SQL_VARIABLE_LIMIT):
-                    chunk_notes = safe_notes[i : i + SQL_VARIABLE_LIMIT]
+                update_chunk_size = SQL_VARIABLE_LIMIT // 3
+                for i in range(0, len(safe_notes), update_chunk_size):
+                    chunk_notes = safe_notes[i : i + update_chunk_size]
 
                     case_parts = []
+                    case_params = []
                     current_ids = []
 
                     for note in chunk_notes:
-                        case_parts.append(
-                            f"WHEN {note.anki_object.id} THEN {note._original_id}"
-                        )
-                        current_ids.append(str(note.anki_object.id))
+                        cur_id = note.anki_object.id
+                        orig_id = note._original_id
+                        if not (
+                            _is_valid_positive_int(cur_id)
+                            and _is_valid_positive_int(orig_id)
+                        ):
+                            continue
+                        case_parts.append("WHEN ? THEN ?")
+                        case_params.extend([cur_id, orig_id])
+                        current_ids.append(cur_id)
+
+                    if not current_ids:
+                        continue
 
                     case_conditions = " ".join(case_parts)
-                    current_anki_ids = ", ".join(current_ids)
+                    in_placeholders = ", ".join("?" * len(current_ids))
+                    params = tuple(case_params + current_ids)
 
                     collection.db.execute(
-                        f"UPDATE notes SET id = CASE id {case_conditions} END WHERE id IN ({current_anki_ids});"
+                        f"UPDATE notes SET id = CASE id {case_conditions} END WHERE id IN ({in_placeholders});",
+                        *params,
                     )
                     collection.db.execute(
-                        f"UPDATE cards SET nid = CASE nid {case_conditions} END WHERE nid IN ({current_anki_ids});"
+                        f"UPDATE cards SET nid = CASE nid {case_conditions} END WHERE nid IN ({in_placeholders});",
+                        *params,
                     )
 
                     # Update note objects after successful DB update
                     for note in chunk_notes:
-                        note.anki_object.id = note._original_id
+                        if _is_valid_positive_int(
+                            note.anki_object.id
+                        ) and _is_valid_positive_int(note._original_id):
+                            note.anki_object.id = note._original_id
 
                 logger.info(
                     f"Successfully restored {len(safe_notes)} original creation timestamps"
@@ -2732,10 +2799,11 @@ class Deck(JsonSerializableAnkiDict):
         # This approach can be costly if we have a lot of decks with specific set of names.
         # And adding random appendix would've been faster, but less user-friendly
         number = 2
-        new_name = initial_name + " (AnkiCollab)"
+        base_name = initial_name + " (AnkiCollab)"
+        new_name = base_name
         deck_id = collection.decks.id(new_name, create=False)
         while deck_id:
-            new_name = new_name + "_" + str(number)
+            new_name = f"{base_name}_{number}"
             number += 1
             deck_id = collection.decks.id(new_name, create=False)
         return new_name

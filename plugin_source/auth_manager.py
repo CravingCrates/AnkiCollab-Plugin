@@ -103,18 +103,28 @@ class AuthManager:
 
     @staticmethod
     def _build_login_data(auth_response):
-        if not auth_response:
+        if not isinstance(auth_response, dict):
             return None
 
+        token = auth_response.get("token")
+        if not isinstance(token, str) or not token:
+            return None
+
+        refresh_token = auth_response.get("refresh_token", "")
+        if not isinstance(refresh_token, str):
+            refresh_token = ""
+
         data = {
-            "token": auth_response.get("token", ""),
-            "refresh_token": auth_response.get("refresh_token", ""),
+            "token": token,
+            "refresh_token": refresh_token,
         }
 
         if "expires_at" in auth_response:
             try:
                 expires_val = auth_response["expires_at"]
-                if isinstance(expires_val, (int, float)):
+                if isinstance(expires_val, (int, float)) and not isinstance(
+                    expires_val, bool
+                ):
                     data["expires_timestamp"] = float(expires_val)
                 elif isinstance(expires_val, str):
                     # Parse ISO format date, handle timezone
@@ -254,7 +264,11 @@ class AuthManager:
         """Attempt to refresh the access token using refresh token"""
         with self._lock:
             self._last_refresh_transient_error = False
-            if not self.auth_data or "refresh_token" not in self.auth_data:
+            if (
+                not self.auth_data
+                or not isinstance(self.auth_data.get("refresh_token"), str)
+                or not self.auth_data.get("refresh_token")
+            ):
                 return False
             snapshot_token = self.auth_data.get("token")
             snapshot_refresh_token = self.auth_data.get("refresh_token")
@@ -339,7 +353,12 @@ class AuthManager:
     def logout(self):
         """Perform logout by invalidating the token and clearing local storage"""
         with self._lock:
-            token = self.auth_data.get("token") if self.auth_data else None
+            if not self._loaded:
+                self._load_auth_data()
+            if not self.auth_data:
+                return
+            token = self.auth_data.get("token")
+            snapshot_profile = config_manager.current_profile_name()
         if token:
             try:
                 # Tell server to invalidate the token via Bearer auth
@@ -355,10 +374,12 @@ class AuthManager:
                 )
 
         with self._lock:
+            if config_manager.current_profile_name() != snapshot_profile:
+                return
             self.auth_data = {}
             self._last_refresh_transient_error = False
             self._transient_refresh_retry_after = 0.0
-            failure = self._persist_auth_data()
+            failure = self._persist_auth_data(expected_profile=snapshot_profile)
         if failure is not None:
             self._warn_save_failed()
 

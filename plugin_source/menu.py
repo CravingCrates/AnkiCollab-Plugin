@@ -122,6 +122,8 @@ def _on_erase_finished(deck_hash, accepted):
 
 
 def delete_subscription(deck_hash, parent_dialog=None):
+    if deck_hash in ("settings", "auth"):
+        return False
     if not askUser(
         f"Are you sure you want to delete the subscription for '{deck_hash}'?",
         title="Delete Subscription",
@@ -234,7 +236,7 @@ def add_to_table(line_edit, table, dialog):
             "timestamp": "2022-12-31 23:59:59",
             "deckId": 0,
             "optional_tags": {},
-            "personal_tags": DEFAULT_PROTECTED_TAGS,
+            "personal_tags": list(DEFAULT_PROTECTED_TAGS),
             consent.STATS_TIMESTAMP_KEY: 0,
         }
         config_manager.write_config(strings_data)
@@ -1524,7 +1526,7 @@ def on_push_all_stats_action():
     if check.status_code != 200 or check.text != "true":
         if check.status_code != 401:
             auth_manager.handle_auth_failure()
-            return
+        return
 
     decks = DeckManager()
     shared = [

@@ -2,8 +2,10 @@ import asyncio
 import json
 import os
 import re
+import stat
 import sys
 import traceback
+from pathlib import Path
 import requests
 
 import aqt
@@ -121,13 +123,34 @@ def _is_valid_media_file(filepath: str) -> bool:
         filepath: Full path to the media file
 
     Returns:
-        True if the file exists and meets minimum size, False otherwise
+        True if the file exists, is a regular file, and meets minimum size, False otherwise
     """
     try:
-        stat = os.stat(filepath)
-        return stat.st_size >= 100  # 100 bytes
+        st = os.stat(filepath)
+        return stat.S_ISREG(st.st_mode) and st.st_size >= 100  # 100 bytes
     except (OSError, TypeError):
         return False
+
+
+def _replace_field_media(content: str, mapping: Dict[str, str]) -> str:
+    """Replace matched media ``fname`` spans in one pass per regex without substring corruption."""
+    if not mapping:
+        return content
+
+    def _replace(m: re.Match) -> str:
+        fname = m.group("fname")
+        new_name = mapping.get(fname)
+        if not new_name:
+            return m.group(0)
+        start = m.start("fname") - m.start(0)
+        end = m.end("fname") - m.start(0)
+        full = m.group(0)
+        return full[:start] + new_name + full[end:]
+
+    updated = content
+    for media_regex in ALL_COMPILED_MEDIA_REGEXES:
+        updated = media_regex.sub(_replace, updated)
+    return updated
 
 
 def _filter_valid_filename_mapping(
@@ -153,11 +176,35 @@ def _filter_valid_filename_mapping(
             logger.warning("Cannot get media directory for validation")
             return {}
 
+    resolved_media_dir = Path(media_dir).resolve()
     valid_mapping = {}
     skipped_count = 0
 
     for old_filename, new_filename in filename_mapping.items():
+        if (
+            not new_filename
+            or not isinstance(new_filename, str)
+            or "/" in new_filename
+            or "\\" in new_filename
+            or "\x00" in new_filename
+            or new_filename in (".", "..")
+        ):
+            skipped_count += 1
+            logger.warning(
+                f"Skipping media reference update: invalid filename: {new_filename}"
+            )
+            continue
         new_filepath = os.path.join(media_dir, new_filename)
+        try:
+            resolved_target = Path(new_filepath).resolve()
+            if not resolved_target.is_relative_to(resolved_media_dir):
+                raise ValueError("Path escapes media directory")
+        except (OSError, ValueError):
+            skipped_count += 1
+            logger.warning(
+                f"Skipping media reference update: unsafe media path: {new_filename}"
+            )
+            continue
         if _is_valid_media_file(new_filepath):
             valid_mapping[old_filename] = new_filename
         else:
@@ -243,27 +290,28 @@ def get_maintainer_data(deckHash):
     if token:
         try:
             token_check_response = api_client.post_empty("/CheckUserToken")
-            if token_check_response.status_code == 200:
-                token_res = token_check_response.text
-                if token_res != "true":
-                    from .menu import force_logout  # bypass circular import
+            if token_check_response.status_code in (401, 403) or (
+                token_check_response.status_code == 200
+                and token_check_response.text != "true"
+            ):
+                from .menu import force_logout  # bypass circular import
 
-                    if auth_manager.refresh_token():
-                        token = auth_manager.get_token()
-                        token_check_response = api_client.post_empty("/CheckUserToken")
-                        if (
-                            token_check_response.status_code != 200
-                            or token_check_response.text != "true"
-                        ):
-                            mw.taskman.run_on_main(
-                                force_logout
-                            )  # Schedule UI action on main thread
-                            token = ""
-                    else:
+                if auth_manager.refresh_token():
+                    token = auth_manager.get_token()
+                    token_check_response = api_client.post_empty("/CheckUserToken")
+                    if (
+                        token_check_response.status_code != 200
+                        or token_check_response.text != "true"
+                    ):
                         mw.taskman.run_on_main(
                             force_logout
                         )  # Schedule UI action on main thread
                         token = ""
+                else:
+                    mw.taskman.run_on_main(
+                        force_logout
+                    )  # Schedule UI action on main thread
+                    token = ""
         except Exception as e:
             logger.error(f"Error checking token: {e}")
             # Network error, return current token but don't force logout
@@ -326,28 +374,16 @@ def update_media_references(
                 continue
 
             modified_note = False
+            note_mapping = {
+                old_filename: filename_mapping[old_filename]
+                for old_filename in old_filenames
+                if old_filename in filename_mapping
+            }
             for i, field_content in enumerate(note.fields):
-                updated_content = field_content
-
-                for old_filename in old_filenames:
-                    if old_filename not in filename_mapping:
-                        continue
-                    new_filename = filename_mapping[old_filename]
-
-                    def make_replacer(old_name, new_name):
-                        return lambda m: m.group(0).replace(old_name, new_name)
-
-                    replacer = make_replacer(old_filename, new_filename)
-
-                    # Apply all regex patterns for this filename
-                    for media_regex in ALL_COMPILED_MEDIA_REGEXES:
-                        new_content = media_regex.sub(replacer, updated_content)
-                        if new_content != updated_content:
-                            updated_content = new_content
-                            modified_note = True
-
+                updated_content = _replace_field_media(field_content, note_mapping)
                 if updated_content != field_content:
                     note.fields[i] = updated_content
+                    modified_note = True
 
             if modified_note:
                 updated_notes.append(note)
@@ -401,10 +437,6 @@ def _compute_media_reference_updates(
 
     updates = []
 
-    # Local helpers (reuse compiled regexes)
-    def make_replacer(old_name, new_name):
-        return lambda m: m.group(0).replace(old_name, new_name)
-
     total = len(notes_to_update)
     processed = 0
     for note_guid, old_filenames in notes_to_update.items():
@@ -418,21 +450,17 @@ def _compute_media_reference_updates(
                 continue
             original_fields = list(note.fields)
             new_fields = list(note.fields)
+            note_mapping = {
+                old_filename: filename_mapping[old_filename]
+                for old_filename in old_filenames
+                if old_filename in filename_mapping
+            }
             modified = False
             for idx, content in enumerate(original_fields):
-                updated_content = content
-                for old_filename in old_filenames:
-                    new_filename = filename_mapping.get(old_filename)
-                    if not new_filename:
-                        continue
-                    replacer = make_replacer(old_filename, new_filename)
-                    for media_regex in ALL_COMPILED_MEDIA_REGEXES:
-                        new_content = media_regex.sub(replacer, updated_content)
-                        if new_content != updated_content:
-                            updated_content = new_content
-                            modified = True
+                updated_content = _replace_field_media(content, note_mapping)
                 if updated_content != content:
                     new_fields[idx] = updated_content
+                    modified = True
             if modified:
                 updates.append(
                     {
@@ -486,32 +514,30 @@ def _apply_media_reference_updates(
 
     notes_to_save = []
 
-    def make_replacer(old_name, new_name):
-        return lambda m: m.group(0).replace(old_name, new_name)
-
     for upd in updates:
         try:
             note = mw.col.get_note(upd["note_id"])  # type: ignore
             if not note:
                 continue
-            if note.mod != upd["mod"]:
-                # Note changed after background processing; recompute on fresh fields.
+            old_filenames = upd.get("old_filenames", [])
+            all_mappings_still_valid = bool(old_filenames) and all(
+                fn in filename_mapping for fn in old_filenames
+            )
+            if note.mod != upd["mod"] or not all_mappings_still_valid:
+                # Note changed or a target media file vanished after background
+                # computation; recompute on current fields using surviving mappings.
+                note_mapping = {
+                    old_filename: filename_mapping[old_filename]
+                    for old_filename in old_filenames
+                    if old_filename in filename_mapping
+                }
                 fresh_fields = list(note.fields)
                 changed_any = False
                 for idx, content in enumerate(fresh_fields):
-                    updated_content = content
-                    for old_filename in upd["old_filenames"]:
-                        new_filename = filename_mapping.get(old_filename)
-                        if not new_filename:
-                            continue
-                        replacer = make_replacer(old_filename, new_filename)
-                        for media_regex in ALL_COMPILED_MEDIA_REGEXES:
-                            new_content = media_regex.sub(replacer, updated_content)
-                            if new_content != updated_content:
-                                updated_content = new_content
-                                changed_any = True
+                    updated_content = _replace_field_media(content, note_mapping)
                     if updated_content != content:
                         fresh_fields[idx] = updated_content
+                        changed_any = True
                 if changed_any:
                     note.fields = fresh_fields
                     notes_to_save.append(note)
@@ -2203,7 +2229,7 @@ def _on_export_deck_created(
                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 "deckId": did,
                 "optional_tags": {},
-                "personal_tags": DEFAULT_PROTECTED_TAGS,
+                "personal_tags": list(DEFAULT_PROTECTED_TAGS),
             }
             config_manager.write_config(strings_data)
 

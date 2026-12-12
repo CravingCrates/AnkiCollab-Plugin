@@ -275,6 +275,8 @@ class Note(JsonSerializableAnkiObject):
             card_to_note_uuid = {}  # card_id -> note_uuid
 
             for note in update_notes:
+                if not note.anki_object:
+                    continue
                 note_uuid = note.get_uuid()
                 if note_uuid not in note_to_deck_map:
                     continue
@@ -366,7 +368,8 @@ class Note(JsonSerializableAnkiObject):
         if import_config and import_config.suspend_new_cards:
             cards_to_suspend = []
             for note in notes:
-                cards_to_suspend.extend(note.anki_object.card_ids())
+                if note.anki_object:
+                    cards_to_suspend.extend(note.anki_object.card_ids())
             if cards_to_suspend:
                 for i in range(0, len(cards_to_suspend), CHUNK_SIZE):
                     chunk = cards_to_suspend[i : i + CHUNK_SIZE]
@@ -479,17 +482,13 @@ class Note(JsonSerializableAnkiObject):
             return value not in (None, "")
 
         # Get protected fields set by maintainer (indices in NEW structure)
-        max_fields = min(
-            len(self.anki_object_dict["fields"]), len(note_model.anki_dict["flds"])
-        )
-
         # use note_model original_name if it exists, otherwise use note_model name
         note_model_name = note_model.anki_dict.get(
             "original_name", note_model.anki_dict["name"]
         )
         protected_fields = [
             num
-            for num in range(max_fields)
+            for num in range(len(note_model.anki_dict["flds"]))
             if import_config.is_personal_field(
                 note_model_name, note_model.anki_dict["flds"][num]["name"]
             )
@@ -558,14 +557,17 @@ class Note(JsonSerializableAnkiObject):
 
         logger.debug(f"Protected fields handled: {protected_fields}")
 
+        protect_prefix_sub_lower = f"{PREFIX_PROTECTED_FIELDS.lower()}::"
         protected_fields_by_tag = []
         if self.anki_object and hasattr(self.anki_object, "tags"):
             protected_fields_by_tag = [
                 tag
                 for tag in self.anki_object.tags
-                if tag.startswith(PREFIX_PROTECTED_FIELDS)
+                if isinstance(tag, str)
+                and tag.lower().startswith(protect_prefix_sub_lower)
             ]
 
+        tags_protected = False
         for tag in protected_fields_by_tag:
             # Ensure tags list exists and protected tags are preserved
             if "tags" not in self.anki_object_dict:
@@ -577,16 +579,18 @@ class Note(JsonSerializableAnkiObject):
                 continue  # broken note?
 
             protected_field = tag.split("::", 1)[1]
+            protected_field_lower = protected_field.lower()
 
-            if (protected_field == "Tags" or protected_field == "All") and hasattr(
+            if protected_field_lower in ("tags", "all") and hasattr(
                 self.anki_object, "tags"
             ):
                 if not is_new:
                     self.anki_object_dict["tags"] = list(
                         self.anki_object.tags
                     )  # Copy to avoid reference issues
+                    tags_protected = True
 
-            if protected_field == "All":
+            if protected_field_lower == "all":
                 # If "All" is protected, copy all fields AND tags from anki_object to anki_object_dict
                 for new_idx, field in enumerate(note_model.anki_dict["flds"]):
                     if not should_preserve(field["name"]):
@@ -652,11 +656,16 @@ class Note(JsonSerializableAnkiObject):
                     self.anki_object_dict["tags"].append(tag)
             logger.debug(f"Preserved personal protected tags: {protected_tags}")
 
-        if import_config.has_optional_tags and "tags" in self.anki_object_dict:
+        if (
+            not tags_protected
+            and import_config.has_optional_tags
+            and "tags" in self.anki_object_dict
+        ):
+            optional_prefix_sub = f"{PREFIX_OPTIONAL_TAGS}::"
             self.anki_object_dict["tags"] = [
                 tag
                 for tag in self.anki_object_dict["tags"]
-                if not tag.startswith(PREFIX_OPTIONAL_TAGS)
+                if not tag.startswith(optional_prefix_sub)
                 or tag.split("::", 1)[1] in import_config.optional_tags
             ]
 
@@ -724,16 +733,18 @@ class Note(JsonSerializableAnkiObject):
         if not self.anki_object or not hasattr(self.anki_object, "tags"):
             return
 
-        for personal_tag in tags:
-            # Remove exact matches
-            if personal_tag in self.anki_object.tags:
-                self.anki_object.tags.remove(personal_tag)
-            # Remove tags that start with the personal_tag prefix (hierarchical tags)
-            self.anki_object.tags = [
-                tag
-                for tag in self.anki_object.tags
-                if not tag.startswith(f"{personal_tag}::")
-            ]
-
-        # Remove any tags that are just whitespace
-        self.anki_object.tags = [tag for tag in self.anki_object.tags if tag.strip()]
+        personal_lower = {
+            personal_tag.lower()
+            for personal_tag in tags
+            if isinstance(personal_tag, str) and personal_tag
+        }
+        self.anki_object.tags = [
+            tag
+            for tag in self.anki_object.tags
+            if isinstance(tag, str)
+            and tag.strip()
+            and tag.lower() not in personal_lower
+            and not any(
+                tag.lower().startswith(f"{prefix}::") for prefix in personal_lower
+            )
+        ]

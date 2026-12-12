@@ -153,7 +153,7 @@ def get_consent(deck_hash: str) -> Optional[Consent]:
         decided_at = raw.get("decided_at")
         account = raw.get("account")
         return Consent(
-            granted=bool(raw.get("granted", False)),
+            granted=raw.get("granted") is True,
             wording_version=_as_version(raw.get("wording_version")),
             decided_at=decided_at if isinstance(decided_at, str) else None,
             account=account if isinstance(account, str) and account else None,

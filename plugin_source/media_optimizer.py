@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import threading
+import unicodedata
 import uuid
 import zlib
 from pathlib import Path
@@ -145,6 +146,34 @@ def is_allowed_filename(filename):
     return True
 
 
+_STATIC_EXTRA_ALLOWED_CHARS = frozenset(".-_ ()+,%&")
+
+
+def _is_allowed_static_filename(filename: str) -> bool:
+    """Validate a ``_``-prefixed static filename using the backend's rules."""
+    if not filename or len(filename) < 4 or len(filename.encode("utf-8")) > 255:
+        return False
+    if not filename.startswith("_"):
+        return False
+    if (
+        "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or "\x00" in filename
+        or filename.endswith(".")
+        or filename.endswith(" ")
+        or not filename.strip()
+        or filename != Path(filename).name
+    ):
+        return False
+    for ch in filename:
+        if unicodedata.category(ch) == "Cc":
+            return False
+        if not (ch.isalnum() or ch in _STATIC_EXTRA_ALLOWED_CHARS):
+            return False
+    return any(ch.isalnum() for ch in filename)
+
+
 def sanitize_filename(filename):
     """
     Sanitize a filename, replacing invalid filenames with random valid ones
@@ -172,8 +201,11 @@ def sanitize_filename(filename):
     if ext not in ALLOWED_EXTENSIONS and not is_static_ext:
         return None  # Invalid extension, can't sanitize
 
-    # Files starting with '_' (static media) are NEVER renamed
+    # Files starting with '_' (static media) are NEVER renamed,
+    # but still must satisfy the backend's static-filename rules.
     if filename.startswith("_"):
+        if not _is_allowed_static_filename(filename):
+            return None
         return filename
 
     # Non-_ files cannot have static extensions (.js, .css, fonts)
@@ -754,13 +786,17 @@ async def optimize_media_file(filename, filepath_obj):
     Returns:
         Tuple of (optimized filepath string, new filename, whether optimization occurred)
     """
-    # Static media files starting with '_' are NEVER renamed and NEVER optimized
+    # Static media files starting with '_' are NEVER renamed and NEVER optimized,
+    # but must still pass filename validation.
     if filename.startswith("_"):
+        if not sanitize_filename(filename):
+            logger.warning(f"Skipping unsafe static filename: {filename}")
+            return None, None, False
         logger.debug(f"Skipping optimization and renaming for static file: {filename}")
         return str(filepath_obj), filename, False
 
     sanitized_name = sanitize_filename(filename)
-    if sanitized_name is None:
+    if not sanitized_name:
         logger.warning(f"Skipping file with invalid extension: {filename}")
         return None, None, False
 
@@ -824,6 +860,16 @@ async def optimize_media_file(filename, filepath_obj):
     if is_optimizable_input:
         intended_webp_filename = f"{current_filepath_obj.stem}.webp"
         intended_webp_filepath = current_filepath_obj.with_name(intended_webp_filename)
+        if intended_webp_filepath.exists():
+            counter = 1
+            while True:
+                candidate = current_filepath_obj.with_name(
+                    f"{current_filepath_obj.stem}_{counter}.webp"
+                )
+                if not candidate.exists():
+                    intended_webp_filepath = candidate
+                    break
+                counter += 1
 
         def _run_bounded_optimize():
             with _CONVERSION_SEMAPHORE:
@@ -978,26 +1024,33 @@ async def optimize_svg_files(svg_file_list):
     for filename, filepath_obj in svg_file_list:
         if filename in sanitized_map:
             sanitized_content, exp_hash, computed_hash = sanitized_map[filename]
+            if not sanitized_content:
+                logger.warning(f"Skipping empty sanitized SVG content for {filename}")
+                result_map[filename] = (str(filepath_obj), "", False)
+                continue
 
-            # Prefer the computed hash from the sanitized content; fall back to exp_hash if missing
-            # Trust the server-provided hash when available to avoid subtle JSON/whitespace
-            # re-encoding differences between the response body and what was hashed on the
-            # server. If it's missing, fall back to our recomputed value.
+            if exp_hash and computed_hash and exp_hash != computed_hash:
+                logger.warning(
+                    f"Sanitized SVG hash mismatch for {filename}: expected={exp_hash}, computed={computed_hash}"
+                )
+
             result_hash = exp_hash or computed_hash or ""
+            tmp_svg_path = filepath_obj.with_name(
+                f"{filepath_obj.name}.tmp.{uuid.uuid4().hex[:8]}"
+            )
             try:
-                # Write sanitized content back to file
-                with open(filepath_obj, "wb") as f:
+                with open(tmp_svg_path, "wb") as f:
                     f.write(sanitized_content.encode("utf-8"))
-
-                # If the provided hash doesn't match what we wrote, log and prefer the on-disk hash later
-                if exp_hash and exp_hash != result_hash:
-                    logger.warning(
-                        f"Sanitized SVG hash mismatch for {filename}: expected={exp_hash}, computed={result_hash}"
-                    )
+                os.replace(tmp_svg_path, filepath_obj)
 
                 result_map[filename] = (str(filepath_obj), result_hash, True)
             except Exception as e:
                 logger.error(f"Error writing optimized SVG {filename}: {str(e)}")
+                try:
+                    tmp_svg_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                result_map[filename] = (str(filepath_obj), "", False)
         else:
             # If sanitization failed or wasn't performed
             result_map[filename] = (str(filepath_obj), "", False)

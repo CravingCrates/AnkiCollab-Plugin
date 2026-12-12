@@ -1,5 +1,6 @@
 import sys
 import webbrowser
+from urllib.parse import urlparse
 from aqt import gui_hooks, mw
 from aqt.browser import Browser, SidebarTreeView, SidebarItem, SidebarItemType
 from anki.decks import DeckId
@@ -35,7 +36,7 @@ from .gear_menu_setup import (
     on_deck_browser_will_show_options_menu,
 )
 from .dialogs import AddChangelogDialog, ProtectFieldsDialog
-from .var_defs import API_BASE_URL, PREFIX_PROTECTED_FIELDS
+from .var_defs import API_BASE_URL, PREFIX_PROTECTED_FIELDS, WEBSITE_BASE_URL
 
 from .auth_manager import auth_manager
 from .notifications_center import refresh_notifications, register_sync_refresh_hook
@@ -108,7 +109,23 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
         return  # Nothing to remove
 
     # Check if all notes belong to the *same* published deck
-    first_note_card = aqt.mw.col.get_note(nids[0]).cards()[0]
+    valid_nids = []
+    skipped_missing = 0
+    for nid in nids:
+        note = aqt.mw.col.get_note(nid)
+        if not note or not note.cards():
+            skipped_missing += 1
+            continue
+        valid_nids.append(nid)
+
+    if not valid_nids:
+        showInfo(
+            "The selected note(s) do not belong to a published AnkiCollab deck.",
+            parent=window if window is not None else mw,
+        )
+        return
+
+    first_note_card = aqt.mw.col.get_note(valid_nids[0]).cards()[0]
     deckHash, error = get_deck_hash_from_card(first_note_card)
 
     if deckHash is None:
@@ -119,10 +136,10 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
         )
         return
 
-    for nid in nids[1:]:  # Check subsequent notes against the first one's deck hash
+    for nid in valid_nids[
+        1:
+    ]:  # Check subsequent notes against the first one's deck hash
         note = aqt.mw.col.get_note(nid)
-        if not note or not note.cards():
-            continue  # Skip if note or cards are missing
         current_hash, _ = get_deck_hash_from_card(note.cards()[0])
         if current_hash != deckHash:
             showInfo(
@@ -131,7 +148,7 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
             )
             return
 
-    guids = get_guids_from_noteids(logger, nids)
+    guids = get_guids_from_noteids(logger, valid_nids)
     if not guids:
         showInfo(
             "Could not retrieve unique identifiers for the selected notes.",
@@ -158,10 +175,10 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
         response.raise_for_status()
         logger.debug(f"Removal request response: {response.text}")
         if askUser(
-            f"Successfully requested removal of {len(nids)} note(s) from AnkiCollab.\nDo you want to delete them locally now?",
+            f"Successfully requested removal of {len(valid_nids)} note(s) from AnkiCollab.\nDo you want to delete them locally now?",
             parent=window if window is not None else mw,
         ):
-            delete_notes(nids)
+            delete_notes(valid_nids)
     except requests.exceptions.RequestException as e:
         showInfo(
             f"Error requesting note removal: {e}",
@@ -259,13 +276,18 @@ def protect_fields_handler(browser: Browser, nids: Sequence[NoteId]) -> None:
         if not aqt.mw.col:
             return  # pointless, but to silence the static python analyzer
 
+        protect_exact_lower = PREFIX_PROTECTED_FIELDS.lower()
+        protect_sub_lower = f"{protect_exact_lower}::"
         notes = [aqt.mw.col.get_note(nid) for nid in nids]
         for note in notes:
-            # Remove existing protection tags
+            # Remove existing protection tags (without clobbering unrelated AnkiCollab_Protect_* user tags)
             note.tags = [
                 tag
                 for tag in note.tags
-                if not tag.lower().startswith(PREFIX_PROTECTED_FIELDS.lower())
+                if not (
+                    tag.lower() == protect_exact_lower
+                    or tag.lower().startswith(protect_sub_lower)
+                )
             ]
             # Add new protection tags
             note.tags.extend(new_protect_tags)
@@ -317,6 +339,8 @@ def _get_protected_fields_from_tags(note) -> List[str]:
             field_part = tag[
                 len(PREFIX_PROTECTED_FIELDS) + 2 :
             ]  # Skip "AnkiCollab_Protect::"
+            if not field_part:
+                continue
             if field_part.lower() == "all":
                 # If "All" tag exists, return all field names
                 return list(note.keys()) + ["Tags"]
@@ -605,6 +629,23 @@ def _open_note_on_ankicollab(note_id: NoteId, editor=None) -> None:
     response.raise_for_status()
 
     target_url = response.json()["url"]
+    parsed = urlparse(target_url) if isinstance(target_url, str) else None
+    trusted_parsed = urlparse(WEBSITE_BASE_URL)
+    trusted_host = trusted_parsed.netloc.lower()
+    allowed_schemes = (
+        ("https",) if trusted_parsed.scheme.lower() == "https" else ("http", "https")
+    )
+    if (
+        not parsed
+        or parsed.scheme.lower() not in allowed_schemes
+        or not parsed.netloc
+        or (
+            parsed.netloc.lower() != trusted_host
+            and not parsed.netloc.lower().endswith("." + trusted_host)
+        )
+    ):
+        logger.warning(f"Blocked untrusted review URL: {target_url}")
+        return
     webbrowser.open(target_url)
 
 
@@ -922,12 +963,13 @@ def hk_get_image_dimensions(image_path: str) -> Tuple[int, int]:
             head = fhandle.read(31)
             size = len(head)
             if size >= 12 and head.startswith(b"RIFF") and head[8:12] == b"WEBP":
-                if head[12:16] == b"VP8 ":
-                    width, height = struct.unpack("<HH", head[26:30])
-                elif head[12:16] == b"VP8X":
-                    width = struct.unpack("<I", head[24:27] + b"\0")[0]
-                    height = struct.unpack("<I", head[27:30] + b"\0")[0]
-                elif head[12:16] == b"VP8L":
+                if head[12:16] == b"VP8 " and size >= 30:
+                    w_raw, h_raw = struct.unpack("<HH", head[26:30])
+                    width, height = w_raw & 0x3FFF, h_raw & 0x3FFF
+                elif head[12:16] == b"VP8X" and size >= 30:
+                    width = struct.unpack("<I", head[24:27] + b"\0")[0] + 1
+                    height = struct.unpack("<I", head[27:30] + b"\0")[0] + 1
+                elif head[12:16] == b"VP8L" and size >= 25:
                     b = head[21:25]
                     width = (((b[1] & 63) << 8) | b[0]) + 1
                     height = (

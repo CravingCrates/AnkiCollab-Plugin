@@ -1,10 +1,13 @@
 from collections import defaultdict
+import io
 import json
 import shutil
 import tempfile
 import os
 import time
+import urllib.parse
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -64,6 +67,11 @@ DEFAULT_REQUEST_TIMEOUT = (30, 120)  # connect, read
 MAX_DOWNLOAD_ATTEMPTS = 4
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 MAX_ARCHIVE_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB — sanity cap on server-supplied size
+MAX_MANIFEST_BYTES = 10 * 1024 * 1024  # 10 MiB
+MAX_DECK_JSON_BYTES = 512 * 1024 * 1024  # 512 MiB
+MAX_MEDIA_ENTRY_BYTES = 250 * 1024 * 1024  # 250 MiB per extracted media file
+MAX_EXTRACTED_MEDIA_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB total extracted media
+MAX_ARCHIVE_ENTRY_COUNT = 100_000
 
 
 class CacheBootstrapError(RuntimeError):
@@ -202,14 +210,40 @@ def validate_user_token(
             "AnkiCollab token check returned HTTP %s; keeping credentials",
             check.status_code,
         )
-        if _allowed_to_notify():
+        if not silent and _allowed_to_notify():
             notify_fn("AnkiCollab server error while checking for updates.")
         return False
 
     return True
 
 
+def _validate_http_url(url: str, label: str = "URL") -> None:
+    if not isinstance(url, str) or not url.strip():
+        raise CacheBootstrapError(f"Invalid {label}: {url}")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise CacheBootstrapError(f"Unsafe {label} scheme or host: {url}")
+
+
+def _safe_gzip_decompress(data: bytes, max_bytes: int = MAX_DECK_JSON_BYTES) -> bytes:
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        chunks = []
+        total = 0
+        while True:
+            chunk = gz.read(DOWNLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise CacheBootstrapError(
+                    f"Decompressed payload exceeded size limit ({max_bytes} bytes)"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
 def _fetch_manifest(manifest_url: str) -> Dict[str, Any]:
+    _validate_http_url(manifest_url, "manifest URL")
     try:
         response = requests.get(manifest_url, timeout=DEFAULT_REQUEST_TIMEOUT)
         response.raise_for_status()
@@ -219,17 +253,35 @@ def _fetch_manifest(manifest_url: str) -> Dict[str, Any]:
             f"Unable to download cache manifest: {manifest_url}"
         ) from exc
 
+    raw_content = getattr(response, "content", None)
+    if (
+        isinstance(raw_content, (bytes, bytearray))
+        and len(raw_content) > MAX_MANIFEST_BYTES
+    ):
+        raise CacheBootstrapError("Cache manifest payload exceeds maximum allowed size")
+
     try:
-        return response.json()
+        manifest = response.json()
     except ValueError as exc:
         logger.error("Invalid JSON received for manifest %s: %s", manifest_url, exc)
         raise CacheBootstrapError("Cache manifest payload is not valid JSON") from exc
 
+    if not isinstance(manifest, dict):
+        raise CacheBootstrapError("Cache manifest payload is not a JSON object")
+    return manifest
+
 
 def _safe_destination(root: Path, relative_path: str) -> Path:
-    root = root.resolve()
-    destination = (root / relative_path).resolve()
-    if not destination.is_relative_to(root):
+    resolved_root = root.resolve()
+    raw_dest = resolved_root / relative_path
+    # Reject symlinks anywhere along the target path inside root
+    cur = resolved_root
+    for part in Path(relative_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise CacheBootstrapError(f"Media path traverses symlink: {relative_path}")
+    destination = raw_dest.resolve()
+    if not destination.is_relative_to(resolved_root):
         raise CacheBootstrapError(
             f"Media path escapes target directory: {relative_path}"
         )
@@ -270,8 +322,15 @@ def _extract_media_entries(archive: zipfile.ZipFile, media_info: Dict[str, Any])
 
     media_dir = Path(mw.col.media.dir())
     extracted = 0
+    total_extracted_bytes = 0
 
-    for entry in archive.infolist():
+    infolist = archive.infolist()
+    if len(infolist) > MAX_ARCHIVE_ENTRY_COUNT:
+        raise CacheBootstrapError(
+            f"Archive contains too many entries ({len(infolist)})"
+        )
+
+    for entry in infolist:
         name = entry.filename
         if entry.is_dir():
             continue
@@ -287,6 +346,11 @@ def _extract_media_entries(archive: zipfile.ZipFile, media_info: Dict[str, Any])
         if (entry.external_attr >> 16) & 0o170000 == 0o120000:
             raise CacheBootstrapError(f"Symlink in archive rejected: {entry.filename}")
 
+        if entry.file_size > MAX_MEDIA_ENTRY_BYTES:
+            raise CacheBootstrapError(
+                f"Media entry exceeds maximum allowed size: {entry.filename}"
+            )
+
         destination = _safe_destination(media_dir, relative_name)
         destination.parent.mkdir(parents=True, exist_ok=True)
 
@@ -294,8 +358,27 @@ def _extract_media_entries(archive: zipfile.ZipFile, media_info: Dict[str, Any])
             # Skip existing files to avoid unnecessary overwrites
             continue
 
-        with archive.open(entry) as source, destination.open("wb") as target:
-            shutil.copyfileobj(source, target)
+        entry_written = 0
+        try:
+            with archive.open(entry) as source, destination.open("wb") as target:
+                while True:
+                    chunk = source.read(DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    entry_written += len(chunk)
+                    total_extracted_bytes += len(chunk)
+                    if entry_written > MAX_MEDIA_ENTRY_BYTES:
+                        raise CacheBootstrapError(
+                            f"Media entry exceeded size limit while extracting: {entry.filename}"
+                        )
+                    if total_extracted_bytes > MAX_EXTRACTED_MEDIA_BYTES:
+                        raise CacheBootstrapError(
+                            "Total extracted media size exceeded safety limit"
+                        )
+                    target.write(chunk)
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
 
         extracted += 1
 
@@ -311,6 +394,7 @@ def _subscription_from_manifest(
 ) -> Dict[str, Any]:
     if not archive_url:
         raise CacheBootstrapError("Cache manifest missing archive URL")
+    _validate_http_url(archive_url, "archive URL")
 
     tmp_path: Optional[Path] = None
 
@@ -367,6 +451,7 @@ def _subscription_from_manifest(
                     else:
                         progress.update(label="Downloading deck...")
 
+                completed = False
                 for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
                     headers = {"Range": f"bytes={downloaded}-"} if downloaded else {}
                     response = None
@@ -431,6 +516,18 @@ def _subscription_from_manifest(
                                 )
 
                         if downloaded:
+                            if response.status_code == 206:
+                                content_range = response.headers.get(
+                                    "Content-Range", ""
+                                )
+                                if content_range:
+                                    range_spec = content_range.strip().lower()
+                                    if not range_spec.startswith(
+                                        f"bytes {downloaded}-"
+                                    ):
+                                        raise CacheBootstrapError(
+                                            f"Unexpected Content-Range header: {content_range}"
+                                        )
                             tmp_file.seek(downloaded)
 
                         cancelled = False
@@ -504,10 +601,13 @@ def _subscription_from_manifest(
                                     time.monotonic() - started_at
                                 ): update_progress(d, t, s, e)
                             )
+                        completed = True
                         break
-                    except CacheArchiveRefreshError:
-                        raise
-                    except OperationAbortedError:
+                    except (
+                        CacheArchiveRefreshError,
+                        CacheBootstrapError,
+                        OperationAbortedError,
+                    ):
                         raise
                     except requests.RequestException as exc:
                         logger.warning(
@@ -529,14 +629,22 @@ def _subscription_from_manifest(
             finally:
                 tmp_file.flush()
 
-        with zipfile.ZipFile(tmp_path) as archive:
+        if not completed:
+            raise CacheBootstrapError("Unable to download cache archive")
+
+        try:
+            archive_cm = zipfile.ZipFile(tmp_path)
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise CacheBootstrapError("Cache archive is not a valid zip file") from exc
+
+        with archive_cm as archive:
             deck_info = manifest.get("deck_data", {})
             deck_path = deck_info.get("path")
             if not deck_path:
                 raise CacheBootstrapError("Cache manifest missing deck data path")
 
             try:
-                deck_bytes = archive.read(deck_path)
+                deck_info_entry = archive.getinfo(deck_path)
             except KeyError as exc:
                 logger.error(
                     "Deck data path %s not found in archive for %s",
@@ -547,11 +655,32 @@ def _subscription_from_manifest(
                     "Deck data not present in cache archive"
                 ) from exc
 
+            if deck_info_entry.file_size > MAX_DECK_JSON_BYTES:
+                raise CacheBootstrapError("Deck data in cache archive is too large")
+
+            try:
+                with archive.open(deck_info_entry) as deck_stream:
+                    chunks = []
+                    total_deck_bytes = 0
+                    while True:
+                        chunk = deck_stream.read(DOWNLOAD_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        total_deck_bytes += len(chunk)
+                        if total_deck_bytes > MAX_DECK_JSON_BYTES:
+                            raise CacheBootstrapError(
+                                "Deck data in cache archive exceeded size limit"
+                            )
+                        chunks.append(chunk)
+                    deck_bytes = b"".join(chunks)
+            except (zipfile.BadZipFile, zlib.error, OSError) as exc:
+                raise CacheBootstrapError("Corrupt deck data in cache archive") from exc
+
             compression = (deck_info.get("compression") or "none").lower()
             if compression in {"gzip", "gz"}:
                 try:
-                    deck_bytes = gzip.decompress(deck_bytes)
-                except (OSError, EOFError) as exc:
+                    deck_bytes = _safe_gzip_decompress(deck_bytes)
+                except (OSError, EOFError, zlib.error) as exc:
                     logger.error(
                         "Failed to decompress deck data for %s (path %s): %s",
                         deck_hash,
@@ -1276,11 +1405,11 @@ def remove_nonexistent_decks(
                 "/CheckDeckAlive", payload, auth=check_auth, timeout=30
             )
             if response.status_code == 200:
-                if response.content == "Error":
+                if response.content == b"Error":
                     notify_fn("A Server Error occurred. Please notify us!")
                 else:
                     webresult = json.loads(response.content)  # type: ignore
-                    if not webresult:
+                    if not webresult or not isinstance(webresult, list):
                         return
                     if (
                         profile_name is None
@@ -1291,11 +1420,16 @@ def remove_nonexistent_decks(
                         )
                         return
                     # we need to remove all the decks that don't exist anymore from the strings_data
+                    allowed_hashes = set(deck_hashes) - {"settings", "auth"}
                     strings_data = config_manager.get_stored_config()
                     if strings_data is not None and len(strings_data) > 0:
                         removed = False
                         for deck_hash in webresult:
-                            if deck_hash in strings_data:
+                            if (
+                                isinstance(deck_hash, str)
+                                and deck_hash in allowed_hashes
+                                and deck_hash in strings_data
+                            ):
                                 del strings_data[deck_hash]
                                 removed = True
                             else:
@@ -1384,7 +1518,7 @@ def async_start_pull(
             )
             if response.status_code == 200:
                 compressed_data = base64.b64decode(response.content)  # type: ignore
-                decompressed_data = gzip.decompress(compressed_data)
+                decompressed_data = _safe_gzip_decompress(compressed_data)
                 webresult = json.loads(decompressed_data.decode("utf-8"))
 
                 try:
@@ -1403,7 +1537,7 @@ def async_start_pull(
                     )
                     if response.status_code == 200:
                         compressed_data = base64.b64decode(response.content)  # type: ignore
-                        decompressed_data = gzip.decompress(compressed_data)
+                        decompressed_data = _safe_gzip_decompress(compressed_data)
                         webresult = json.loads(decompressed_data.decode("utf-8"))
                         try:
                             webresult = _resolve_cache_bootstrap_entries(

@@ -23,7 +23,10 @@ class DeckConfig(JsonSerializableAnkiDict):
 
         config_dict = self.fetch_or_create_config(collection)
 
-        config_dict.update(self.anki_dict)
+        payload_without_id = {
+            key: value for key, value in self.anki_dict.items() if key != "id"
+        }
+        config_dict.update(payload_without_id)
         collection.decks.update_config(config_dict)
 
         self.anki_dict = config_dict

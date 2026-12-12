@@ -908,7 +908,7 @@ def set_value(key: str, value: Any) -> None:
         activated = _activate_if_possible()
         directory = _require_profile_dir()
         stored = deepcopy(_config_cache)
-        stored[key] = value
+        stored[key] = deepcopy(value)
         _write_json(directory / CONFIG_FILE, stored)
         _config_cache.clear()
         _config_cache.update(stored)
@@ -929,7 +929,7 @@ def update_values(updates: Dict[str, Any]) -> None:
         activated = _activate_if_possible()
         directory = _require_profile_dir()
         stored = deepcopy(_config_cache)
-        stored.update(updates)
+        stored.update(deepcopy(updates))
         _write_json(directory / CONFIG_FILE, stored)
         _config_cache.clear()
         _config_cache.update(stored)
