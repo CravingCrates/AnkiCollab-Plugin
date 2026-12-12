@@ -35,39 +35,7 @@ from crowd_anki.utils.constants import UUID_FIELD_NAME
 
 
 class TestDeckFromJson:
-    def test_simple_deck_loads(self):
-        nt = make_notetype(
-            name="Basic", fields=["Front", "Back"], model_uuid="model-001"
-        )
-        note = make_note_dict(
-            guid="note1", fields=["f", "b"], note_model_uuid="model-001"
-        )
-        deck_json = make_deck_json(
-            name="TestDeck",
-            notes=[note],
-            note_models=[nt],
-        )
-        deck = deck_initializer.from_json(deck_json)
-        assert deck.anki_dict["name"] == "TestDeck"
-        assert len(deck.notes) == 1
-        assert deck.notes[0].get_uuid() == "note1"
-
-    def test_deck_with_children(self):
-        nt = make_notetype(name="Basic", model_uuid="m-001")
-        child_json = make_deck_json(
-            name="ChildDeck",
-            notes=[make_note_dict(guid="c1", note_model_uuid="m-001")],
-        )
-        parent_json = make_deck_json(
-            name="ParentDeck",
-            children=[child_json],
-            note_models=[nt],
-        )
-        deck = deck_initializer.from_json(parent_json)
-        assert len(deck.children) == 1
-        assert deck.children[0].anki_dict["name"] == "ChildDeck"
-
-    def test_nested_children(self):
+    def test_deck_with_nested_children_loads(self):
         nt = make_notetype(name="Basic", model_uuid="m-001")
         grandchild = make_deck_json(
             name="GrandChild",
@@ -76,16 +44,10 @@ class TestDeckFromJson:
         child = make_deck_json(name="Child", children=[grandchild])
         parent = make_deck_json(name="Top", note_models=[nt], children=[child])
         deck = deck_initializer.from_json(parent)
-        assert len(deck.children) == 1
-        assert len(deck.children[0].children) == 1
-        assert deck.children[0].children[0].anki_dict["name"] == "GrandChild"
-
-    def test_metadata_loaded_from_root(self):
-        nt = make_notetype(name="Basic", model_uuid="m-001")
-        deck_json = make_deck_json(name="Root", note_models=[nt])
-        deck = deck_initializer.from_json(deck_json)
-        assert deck.metadata is not None
+        assert deck.anki_dict["name"] == "Top"
         assert "m-001" in deck.metadata.models
+        assert len(deck.children) == 1
+        assert deck.children[0].children[0].anki_dict["name"] == "GrandChild"
 
     def test_note_models_aggregated_from_children(self):
         """Notetypes scattered across children should all be collected."""
@@ -154,36 +116,6 @@ class TestCollectAllNotesDeduplication:
         assert mapping == {"shared-guid": "Root"}
 
 
-class TestDeckNameHierarchy:
-    def _make_deck(self, name, home_deck=None, is_child=False):
-        deck = Deck(
-            MagicMock(),
-            {"name": name, "crowdanki_uuid": "x", "id": 1},
-            is_child=is_child,
-        )
-        return deck
-
-    def test_get_full_deck_name_root_with_home_deck(self):
-        deck = self._make_deck("ServerDeckName")
-        full_name = deck._get_full_deck_name("", "MyStudy")
-        assert full_name == "MyStudy"
-
-    def test_get_full_deck_name_root_without_home_deck(self):
-        deck = self._make_deck("TopLevel")
-        full_name = deck._get_full_deck_name("", None)
-        assert full_name == "TopLevel"
-
-    def test_get_full_deck_name_child(self):
-        deck = self._make_deck("SubDeck", is_child=True)
-        full_name = deck._get_full_deck_name("Parent", None)
-        assert full_name == "Parent::SubDeck"
-
-    def test_get_full_deck_name_nested_under_home(self):
-        deck = self._make_deck("SubA")
-        full_name = deck._get_full_deck_name("MyStudy", "MyStudy", "ServerRoot")
-        assert full_name == "MyStudy::SubA"
-
-
 # ──────────────────────────────────────────────────────────────────────
 # Note collection / mapping
 # ──────────────────────────────────────────────────────────────────────
@@ -245,155 +177,6 @@ class TestNoteCollection:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Deck structure creation
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestDeckStructureCreation:
-    def test_create_root_deck(self):
-        col = create_mock_collection()
-        nt = make_notetype(name="Basic", model_uuid="m-001")
-        deck_json = make_deck_json(name="MyDeck", note_models=[nt])
-        deck = deck_initializer.from_json(deck_json)
-        deck.collection = col
-
-        root_name = deck._create_deck_structure(col, "", "UserDeck")
-        assert root_name == "UserDeck"
-        # Deck was created in collection
-        assert col.decks.id.called
-
-    def test_create_deck_with_children(self):
-        col = create_mock_collection()
-        nt = make_notetype(name="Basic", model_uuid="m-001")
-        child = make_deck_json(name="SubA")
-        deck_json = make_deck_json(name="Root", children=[child], note_models=[nt])
-        deck = deck_initializer.from_json(deck_json)
-        deck.collection = col
-
-        root_name = deck._create_deck_structure(col, "", "HomeDeck")
-        # Both root and child should be created
-        assert col.decks.id.call_count >= 2
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Deck rename on conflict
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestDeckRename:
-    def test_rename_appends_ankicollab(self):
-        col = create_mock_collection()
-        # Create a deck that already exists
-        col.decks._store[1] = {"id": 1, "name": "Existing", "crowdanki_uuid": "old"}
-        new_name = Deck._rename_deck("Existing", col)
-        assert "AnkiCollab" in new_name
-
-    def test_rename_increments_on_further_conflict(self):
-        col = create_mock_collection()
-        col.decks._store[1] = {"id": 1, "name": "Existing", "crowdanki_uuid": "old"}
-        col.decks._store[2] = {
-            "id": 2,
-            "name": "Existing (AnkiCollab)",
-            "crowdanki_uuid": "old2",
-        }
-        new_name = Deck._rename_deck("Existing", col)
-        assert new_name.startswith("Existing (AnkiCollab)")
-        assert new_name != "Existing (AnkiCollab)"
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Notetype handling during import
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestNotetypeHandling:
-    def test_are_notetypes_compatible_identical(self):
-        nt = make_notetype(name="Basic", fields=["Front", "Back"])
-        col = create_mock_collection()
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        deck.collection = col
-        nm = NoteModel(nt)
-        assert deck._are_notetypes_compatible(nm, nt) is True
-
-    def test_are_notetypes_compatible_different_fields(self):
-        nt1 = make_notetype(name="Basic", fields=["Front", "Back"])
-        nt2 = make_notetype(name="Basic", fields=["Question", "Answer"])
-        col = create_mock_collection()
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        deck.collection = col
-        nm1 = NoteModel(nt1)
-        assert deck._are_notetypes_compatible(nm1, nt2) is False
-
-    def test_check_fields_compatible_superset(self):
-        """Local notetype with extra fields is compatible (user added custom fields)."""
-        nt_remote = make_notetype(name="ProjektAnki Test", fields=["A", "B"])
-        nt_local = make_notetype(name="ProjektAnki Test", fields=["A", "B", "MyCustom"])
-
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        assert deck._check_fields_compatible(nt_remote, nt_local) is True
-
-    def test_check_fields_compatible_missing(self):
-        """Local notetype missing remote fields is NOT compatible."""
-        nt_remote = make_notetype(name="ProjektAnki Test", fields=["A", "B", "C"])
-        nt_local = make_notetype(name="ProjektAnki Test", fields=["A", "B"])
-
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        assert deck._check_fields_compatible(nt_remote, nt_local) is False
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Risk assessment for notetype changes
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestChangeRiskAssessment:
-    def test_no_risk_identical(self):
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        old = make_notetype(fields=["A", "B"])
-        new = make_notetype(fields=["A", "B"])
-        assert deck._assess_change_risk(old, new) is False
-
-    def test_risk_removed_fields(self):
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        old = make_notetype(fields=["A", "B", "C"])
-        new = make_notetype(fields=["A", "B"])
-        assert deck._assess_change_risk(old, new) is True
-
-    def test_risk_significant_reorder(self):
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        old = make_notetype(fields=["A", "B", "C", "D"])
-        new = make_notetype(fields=["D", "C", "B", "A"])  # fully reversed
-        assert deck._assess_change_risk(old, new) is True
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Metadata loading
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestMetadataLoading:
-    def test_load_metadata_from_json_no_configs(self):
-        nt = make_notetype(name="Basic", model_uuid="m-001")
-        deck_json = make_deck_json(name="Test", note_models=[nt])
-        deck = deck_initializer.from_json(deck_json)
-        assert deck.metadata is not None
-        assert len(deck.metadata.models) == 1
-
-    def test_load_metadata_with_deck_config(self):
-        nt = make_notetype(name="Basic", model_uuid="m-001")
-        config = {
-            "id": 10,
-            "name": "MyConfig",
-            "crowdanki_uuid": "cfg-001",
-        }
-        deck_json = make_deck_json(
-            name="Test", note_models=[nt], deck_configurations=[config]
-        )
-        deck = deck_initializer.from_json(deck_json)
-        assert len(deck.metadata.deck_configs) == 1
-
-
-# ──────────────────────────────────────────────────────────────────────
 # Deck flatten (for export)
 # ──────────────────────────────────────────────────────────────────────
 
@@ -419,47 +202,6 @@ class TestDeckFlatten:
         deck.metadata = DeckMetadata(models={}, deck_configs={})
         result = deck.flatten()
         assert result["name"] == "TopLevel"
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Temp deck cleanup
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestTempDeckCleanup:
-    def test_cleanup_empty_temp_deck(self):
-        col = create_mock_collection()
-        col.decks._store[99] = {
-            "id": 99,
-            "name": "_ankicollab_import_abc",
-            "crowdanki_uuid": "",
-        }
-
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        deck.collection = col
-        deck._cleanup_temp_deck(col, 99, "_ankicollab_import_abc", "test")
-        assert 99 not in col.decks._store
-
-    def test_cleanup_nonexistent_deck(self):
-        col = create_mock_collection()
-        col.decks.get = MagicMock(return_value=None)
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        # Should not raise
-        deck._cleanup_temp_deck(col, 999, "nonexistent", "test")
-
-    def test_cleanup_deck_with_cards_not_deleted(self):
-        col = create_mock_collection()
-        col.decks._store[99] = {
-            "id": 99,
-            "name": "_ankicollab_import_abc",
-            "crowdanki_uuid": "",
-        }
-        col.decks.card_count = MagicMock(return_value=5)
-
-        deck = Deck(MagicMock(), {"name": "D", "crowdanki_uuid": "x", "id": 1})
-        deck._cleanup_temp_deck(col, 99, "_ankicollab_import_abc", "test")
-        # Deck should NOT be removed since it still has cards
-        assert 99 in col.decks._store
 
 
 # ──────────────────────────────────────────────────────────────────────

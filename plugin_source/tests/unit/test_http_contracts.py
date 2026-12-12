@@ -119,31 +119,16 @@ class TestAddSubscription:
     """POST /AddSubscription — AuthenticatedUser + Json<SubscriptionRequest>
     Payload built by identifier.subscribe_to_deck()."""
 
-    def test_payload_matches_backend_struct(self, auth_token):
+    def test_payload_and_headers_match_backend_struct(self, auth_token):
         with rmock.Mocker() as m:
             m.post(rmock.ANY, json="ok", status_code=200)
             assert subscribe_to_deck("abc123") is True
+            assert m.last_request.url.endswith("/AddSubscription")
+            assert m.last_request.method == "POST"
+            assert m.last_request.headers["Authorization"] == f"Bearer {TOKEN}"
             sent = m.last_request.json()
             assert set(sent.keys()) == SUBSCRIPTION_FIELDS
             assert sent["deck_hash"] == "abc123"
-
-    def test_sends_bearer_header(self, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok")
-            subscribe_to_deck("abc123")
-            assert m.last_request.headers["Authorization"] == f"Bearer {TOKEN}"
-
-    def test_method_is_post(self, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok")
-            subscribe_to_deck("abc123")
-            assert m.last_request.method == "POST"
-
-    def test_no_user_hash_in_payload(self, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok")
-            subscribe_to_deck("abc123")
-            assert "user_hash" not in m.last_request.json()
 
 
 class TestRemoveSubscription:
@@ -153,13 +138,8 @@ class TestRemoveSubscription:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, json="ok", status_code=200)
             assert unsubscribe_from_deck("xyz") is True
+            assert m.last_request.url.endswith("/RemoveSubscription")
             assert set(m.last_request.json().keys()) == SUBSCRIPTION_FIELDS
-
-    def test_no_user_hash_in_payload(self, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok")
-            unsubscribe_from_deck("xyz")
-            assert "user_hash" not in m.last_request.json()
 
 
 class TestSubmitChangelog:
@@ -175,16 +155,11 @@ class TestSubmitChangelog:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, json="ok", status_code=200)
             self._publish("Fixed typo")
+            assert m.last_request.url.endswith("/submitChangelog")
             sent = m.last_request.json()
             assert set(sent.keys()) == SUBMIT_CHANGELOG_FIELDS
             assert sent["deck_hash"] == "h"
             assert sent["changelog"] == "Fixed typo"
-
-    def test_no_token_in_payload(self, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok")
-            self._publish("text")
-            assert "token" not in m.last_request.json()
 
 
 class TestCreateDeckLink:
@@ -217,16 +192,11 @@ class TestCreateDeckLink:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, text="Success", status_code=200)
             self._run(auth_token)
+            assert m.last_request.url.endswith("/CreateDeckLink")
             sent = m.last_request.json()
             assert set(sent.keys()) == CREATE_DECK_LINK_FIELDS
             assert sent["subscriber_deck_hash"] == "sub_hash"
             assert sent["base_deck_hash"] == "base_hash"
-
-    def test_no_token_in_payload(self, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, text="Success")
-            self._run(auth_token)
-            assert "token" not in m.last_request.json()
 
 
 class TestCreateNewNoteLink:
@@ -250,17 +220,12 @@ class TestCreateNewNoteLink:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, json="ok", status_code=200)
             self._link(mw_mock, [101, 102], ["g1", "g2"])
+            assert m.last_request.url.endswith("/CreateNewNoteLink")
             sent = m.last_request.json()
             assert set(sent.keys()) == CREATE_NOTE_LINK_FIELDS
             assert sent["subscriber_deck_hash"] == "sub_hash"
             assert sent["base_deck_hash"] == "base_hash"
             assert sent["note_guids"] == ["g1", "g2"]
-
-    def test_no_token_in_payload(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok")
-            self._link(mw_mock, [1], ["g1"])
-            assert "token" not in m.last_request.json()
 
 
 class TestRequestRemoval:
@@ -284,17 +249,12 @@ class TestRequestRemoval:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, json="ok", status_code=200)
             remove_notes([101])
+            assert m.last_request.url.endswith("/requestRemoval")
             sent = m.last_request.json()
             assert set(sent.keys()) == NOTE_REMOVAL_FIELDS
             assert sent["remote_deck"] == "target_hash"
             assert sent["note_guids"] == ["g1"]
             assert sent["force_overwrite"] is False
-
-    def test_no_token_in_payload(self, mw_mock, auth_token, ready):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok")
-            remove_notes([101])
-            assert "token" not in m.last_request.json()
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -322,15 +282,11 @@ class TestUploadDeckStats:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, text="ok")
             self._upload(mw_mock)
+            assert m.last_request.url.endswith("/UploadDeckStats")
+            assert m.last_request.headers["Content-Type"] == "text/plain"
             body = _decode_gzip_body(m.last_request.text)
             assert set(body.keys()) == STATS_INFO_FIELDS
             assert body["deck_hash"] == "hash_up"
-
-    def test_consent_version_is_reported(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, text="ok")
-            self._upload(mw_mock)
-            body = _decode_gzip_body(m.last_request.text)
             assert body["consent_version"] == consent.CURRENT_WORDING_VERSION
 
     def test_nothing_is_sent_without_consent(self, mw_mock, auth_token):
@@ -349,60 +305,29 @@ class TestUploadDeckStats:
             ReviewHistory("hash_up").upload_review_history(0)
             assert m.last_request is None
 
-    def test_no_user_hash_in_payload(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, text="ok")
-            self._upload(mw_mock)
-            body = _decode_gzip_body(m.last_request.text)
-            assert "user_hash" not in body
-
-    def test_content_type_is_text_plain(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, text="ok")
-            self._upload(mw_mock)
-            assert m.last_request.headers["Content-Type"] == "text/plain"
-
 
 class TestDeleteDeckStats:
     """POST /DeleteDeckStats — the withdrawal path consent.request_erasure()."""
 
-    def test_request_shape(self, mw_mock, auth_token):
+    @pytest.mark.parametrize(
+        ("status_code", "payload", "expected"),
+        [
+            (202, {"status": "scheduled"}, True),
+            (200, {"status": "nothing_to_delete"}, True),
+            (500, None, False),
+            (404, None, False),
+        ],
+    )
+    def test_request_shape_and_statuses(
+        self, mw_mock, auth_token, status_code, payload, expected
+    ):
         with rmock.Mocker() as m:
-            m.post(rmock.ANY, json={"status": "scheduled"}, status_code=202)
-            assert consent.request_erasure("hash_up") is True
+            kwargs = {"json": payload} if payload is not None else {}
+            m.post(rmock.ANY, status_code=status_code, **kwargs)
+            assert consent.request_erasure("hash_up") is expected
+            assert m.last_request.url.endswith("/DeleteDeckStats")
             assert m.last_request.json() == {"deck_hash": "hash_up"}
             assert m.last_request.headers["Authorization"].startswith("Bearer ")
-
-    def test_scheduled_is_accepted(self, mw_mock, auth_token):
-        # Deletion runs asynchronously on the server; 202 is the normal answer.
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json={"status": "scheduled"}, status_code=202)
-            assert consent.request_erasure("hash_up") is True
-
-    def test_never_sends_a_user_id(self, mw_mock, auth_token):
-        # The server derives the user from the token; the client must not name one.
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json={"status": "nothing_to_delete"}, status_code=200)
-            consent.request_erasure("hash_up")
-            body = m.last_request.json()
-            assert set(body.keys()) == {"deck_hash"}
-
-    def test_nothing_to_delete_is_a_success(self, mw_mock, auth_token):
-        # Must not leave the item stuck in the retry queue.
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json={"status": "nothing_to_delete"}, status_code=200)
-            assert consent.request_erasure("gone") is True
-
-    def test_server_error_is_not_success(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, status_code=500)
-            assert consent.request_erasure("hash_up") is False
-
-    def test_missing_route_is_not_success(self, mw_mock, auth_token):
-        # An older server has no route: keep the request queued.
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, status_code=404)
-            assert consent.request_erasure("hash_up") is False
 
 
 class TestSubmitCard:
@@ -429,6 +354,7 @@ class TestSubmitCard:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, text="ok")
             self._submit(mw_mock)
+            assert m.last_request.url.endswith("/submitCard")
             body = _decode_gzip_body(m.last_request.text)
             assert set(body.keys()) == SUBMIT_CARD_FIELDS
             assert body["remote_deck"] == "hash"
@@ -439,13 +365,6 @@ class TestSubmitCard:
             assert body["force_overwrite"] is False
             # deck is a serialized JSON string
             assert json.loads(body["deck"])["name"] == "My Deck"
-
-    def test_no_token_in_payload(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, text="ok")
-            self._submit(mw_mock)
-            body = _decode_gzip_body(m.last_request.text)
-            assert "token" not in body
 
 
 class TestCreateDeck:
@@ -459,16 +378,10 @@ class TestCreateDeck:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, json={"id": "deck_id"})
             self._create()
+            assert m.last_request.url.endswith("/createDeck")
             body = _decode_gzip_body(m.last_request.text)
             assert set(body.keys()) == CREATE_DECK_FIELDS
             assert json.loads(body["deck"])["name"] == "My Deck"
-
-    def test_no_username_in_payload(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json={"id": "deck_id"})
-            self._create()
-            body = _decode_gzip_body(m.last_request.text)
-            assert "username" not in body
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -486,6 +399,7 @@ class TestCheckUserToken:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, text="true", status_code=200)
             token, _auto = get_maintainer_data("hash")
+            assert m.last_request.url.endswith("/CheckUserToken")
             assert m.last_request.headers["Authorization"] == f"Bearer {TOKEN}"
             assert m.last_request.body is None or m.last_request.body == b""
             assert token == TOKEN
@@ -498,6 +412,7 @@ class TestGetUserHashFromToken:
         with rmock.Mocker() as m:
             m.post(rmock.ANY, json="abc123hash", status_code=200)
             assert get_user_hash() == "abc123hash"
+            assert m.last_request.url.endswith("/GetUserHashFromToken")
             assert m.last_request.headers["Authorization"] == f"Bearer {TOKEN}"
 
 
@@ -522,7 +437,7 @@ class TestGetMissingMedia:
 class TestRemoveToken:
     """POST /removeToken — built by auth_manager.logout()."""
 
-    def test_uses_post_not_get(self):
+    def test_uses_post_and_bearer_without_token_in_url(self):
         with rmock.Mocker() as m:
             m.post(rmock.ANY, text="ok")
             auth_manager.auth_data = {"token": TOKEN}
@@ -531,142 +446,6 @@ class TestRemoveToken:
             finally:
                 auth_manager.auth_data = {}
             assert m.last_request.method == "POST"
-
-    def test_token_not_in_url_path(self):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, text="ok")
-            auth_manager.auth_data = {"token": TOKEN}
-            try:
-                auth_manager.logout()
-            finally:
-                auth_manager.auth_data = {}
+            assert m.last_request.url.endswith("/removeToken")
             assert TOKEN not in m.last_request.path
             assert m.last_request.headers["Authorization"] == f"Bearer {TOKEN}"
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Contract tests — login (backend contract only)
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-
-class TestLogin:
-    """POST /login — Json<auth::Login>.
-
-    The addon's login is handled by a webview (no Python function builds this
-    payload), so this remains a pure backend-contract check: the login webview
-    must POST JSON (email/password), never form data.
-    """
-
-    def test_sends_json_not_form_data(self):
-        import requests
-
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json={"token": "t", "refresh_token": "r"})
-            payload = {"email": "user@test.com", "password": "pass123"}
-            requests.post("https://example.com/login", json=payload, timeout=10)
-            assert m.last_request.headers["Content-Type"] == "application/json"
-            body = m.last_request.json()
-            assert "email" in body
-            assert "password" in body
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Contract tests — fields that must NOT be sent (removed from structs.rs)
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-
-class TestRemovedFields:
-    """Verify payloads built by the REAL functions contain no fields removed
-    from the backend structs (token, user_hash, username, user_token)."""
-
-    REMOVED_FIELDS = {"token", "user_hash", "username", "user_token"}
-
-    def _assert_no_removed(self, payload_keys, endpoint):
-        sent = set(payload_keys)
-        assert sent.isdisjoint(
-            self.REMOVED_FIELDS
-        ), f"{endpoint} still sends removed fields: {sent & self.REMOVED_FIELDS}"
-
-    def test_json_endpoints(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok", status_code=200)
-            subscribe_to_deck("h")
-            self._assert_no_removed(m.last_request.json().keys(), "/AddSubscription")
-
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok", status_code=200)
-            unsubscribe_from_deck("h")
-            self._assert_no_removed(m.last_request.json().keys(), "/RemoveSubscription")
-
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok", status_code=200)
-            AddChangelogDialog(deck_hash="h", parent=None).publish()
-            self._assert_no_removed(m.last_request.json().keys(), "/submitChangelog")
-
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok", status_code=200)
-            mw_mock.col.get_note.side_effect = lambda nid: MagicMock(
-                cards=MagicMock(return_value=[])
-            )
-            with (
-                patch("hooks.auth_manager.is_logged_in", return_value=True),
-                patch("hooks.get_guids_from_noteids", return_value=["g1"]),
-                patch("hooks.QueryOp", _RunOpQueryOp),
-            ):
-                create_note_links_handler(
-                    MagicMock(), [1], subscriber_hash="a", base_hash="b"
-                )
-            self._assert_no_removed(m.last_request.json().keys(), "/CreateNewNoteLink")
-
-    def test_gzip_endpoints(self, mw_mock, auth_token):
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json={"id": "x"})
-            with patch("export_manager.get_personal_tags", return_value=[]):
-                _create_deck_op(_make_deck_repr())
-            self._assert_no_removed(
-                _decode_gzip_body(m.last_request.text).keys(), "/createDeck"
-            )
-
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, text="ok")
-            mw_mock.col.decks.name.return_value = "P::C"
-            with (
-                patch("export_manager.get_deck_hash_from_did", return_value="h"),
-                patch("export_manager.get_local_deck_from_hash", return_value="C"),
-                patch(
-                    "export_manager.get_maintainer_data", return_value=("token", False)
-                ),
-                patch("export_manager.get_personal_tags", return_value=[]),
-            ):
-                _submit_deck_op(
-                    deck=_make_deck_repr(),
-                    did=1,
-                    rationale=11,
-                    commit_text="",
-                    media_files_info=[],
-                    media_file_paths={},
-                )
-            self._assert_no_removed(
-                _decode_gzip_body(m.last_request.text).keys(), "/submitCard"
-            )
-
-
-# ── api_client-level checks (transport layer only) ────────────────────
-# These are NOT payload-contract tests (those live above) — they verify the
-# transport wrapper itself is intact.
-
-
-class TestApiClientTransport:
-    def test_post_json_sends_content_type(self, auth_token):
-        c = _ApiClient()
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json="ok")
-            c.post_json("/anything", {"a": 1})
-            assert m.last_request.headers["Content-Type"] == "application/json"
-
-    def test_post_empty_sends_no_body(self, auth_token):
-        c = _ApiClient()
-        with rmock.Mocker() as m:
-            m.post(rmock.ANY, json=True)
-            c.post_empty("/CheckUserToken")
-            assert m.last_request.body is None or m.last_request.body == b""

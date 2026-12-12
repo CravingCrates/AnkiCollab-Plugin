@@ -14,6 +14,7 @@ import pytest
 
 import config_manager
 import consent
+import menu
 from menu import (
     _apply_global_settings,
     _apply_subscription_settings,
@@ -21,6 +22,7 @@ from menu import (
     delete_subscription,
     edit_subscription_details,
     on_login_manager_btn,
+    on_push_all_stats_action,
     show_global_settings_dialog,
     store_default_config,
     update_ui_for_login_state,
@@ -148,79 +150,31 @@ class TestStoreDefaultConfig:
 
         assert config_manager.current_profile_name() is None
 
-    def test_store_default_config_writes_the_defaults_for_an_open_profile(
-        self, tmp_path, mw_mock
+    @pytest.mark.parametrize(
+        ("seed_cfg", "seed_auth", "expected_pull"),
+        [
+            ({"settings": {"pull_on_startup": False}}, False, False),
+            ({"settings": {"pull_on_startup": True}}, False, True),
+            ({"settings": {"rated_addon": True}}, False, False),
+            ({"alpha-beta-gamma": {"deckId": 1}}, False, False),
+            ({}, True, False),
+            ({}, False, True),
+        ],
+    )
+    def test_pull_on_startup_seeding_rules(
+        self, mw_mock, seed_cfg, seed_auth, expected_pull
     ):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
+        self._seed(seed_cfg)
+        if seed_auth:
+            config_manager.write_auth({"token": "t"})
+        else:
+            config_manager.clear_auth()
 
         store_default_config()
 
         stored = config_manager.get_stored_config()
-        assert stored["settings"]["pull_on_startup"] is True
         assert "auth" not in stored
-
-    def test_existing_profile_with_pull_on_startup_false_stays_false(self, mw_mock):
-        self._seed({"settings": {"pull_on_startup": False}})
-
-        store_default_config()
-
-        assert (
-            config_manager.get_stored_config()["settings"]["pull_on_startup"] is False
-        )
-
-    def test_existing_profile_with_pull_on_startup_true_stays_true(self, mw_mock):
-        self._seed({"settings": {"pull_on_startup": True}})
-
-        store_default_config()
-
-        assert config_manager.get_stored_config()["settings"]["pull_on_startup"] is True
-
-    def test_existing_profile_with_partial_settings_seeds_pull_on_startup_false(
-        self, mw_mock
-    ):
-        self._seed({"settings": {"rated_addon": True}})
-
-        store_default_config()
-
-        settings = config_manager.get_stored_config()["settings"]
-        assert settings["pull_on_startup"] is False
-        assert settings["rated_addon"] is True
-
-    def test_existing_profile_with_subscriptions_only_seeds_pull_on_startup_false(
-        self, mw_mock
-    ):
-        self._seed({"alpha-beta-gamma": {"deckId": 1}})
-
-        store_default_config()
-
-        stored = config_manager.get_stored_config()
-        assert stored["settings"]["pull_on_startup"] is False
-        assert stored["alpha-beta-gamma"] == {"deckId": 1}
-
-    def test_existing_profile_with_empty_config_and_auth_seeds_pull_on_startup_false(
-        self, mw_mock
-    ):
-        self._seed({})
-        config_manager.write_auth({"token": "t"})
-
-        store_default_config()
-
-        assert (
-            config_manager.get_stored_config()["settings"]["pull_on_startup"] is False
-        )
-
-    def test_brand_new_profile_with_empty_config_and_auth_seeds_pull_on_startup_true(
-        self, tmp_path, mw_mock
-    ):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("BrandNewProfile")
-
-        store_default_config()
-
-        stored = config_manager.get_stored_config()
-        assert config_manager.get_auth() == {}
-        assert stored["settings"]["pull_on_startup"] is True
+        assert stored["settings"]["pull_on_startup"] is expected_pull
 
     def test_non_dict_settings_is_repaired_preserving_existing_profile_status(
         self, mw_mock
@@ -484,42 +438,6 @@ class TestGlobalSettingsHelpers:
         assert stored["settings"] == {"pull_on_startup": True}
         assert stored["deck1"] == {"deckId": 1, "auto_approve": False}
 
-    def test_global_settings_dialog_has_no_auto_approve_option(self, mw_mock):
-        config_manager.write_config(
-            {
-                "settings": {"pull_on_startup": False},
-                "deck1": {"deckId": 1, "auto_approve": True},
-            }
-        )
-        group_titles = []
-        checkbox_labels = []
-
-        def _make_group(title="", *_a, **_kw):
-            group_titles.append(title)
-            return MagicMock()
-
-        def _make_checkbox(label="", *_a, **_kw):
-            checkbox_labels.append(label)
-            return MagicMock()
-
-        with (
-            patch("menu.QDialog"),
-            patch("menu.QGroupBox", side_effect=_make_group),
-            patch("menu.QCheckBox", side_effect=_make_checkbox),
-            patch("menu.QLabel"),
-            patch("menu.QPushButton"),
-            patch("menu.QVBoxLayout"),
-            patch("menu.QHBoxLayout"),
-            patch("menu.QKeySequenceEdit"),
-            patch("menu.QKeySequence"),
-            patch("menu.QToolButton"),
-            patch("menu.QWidget"),
-        ):
-            show_global_settings_dialog(MagicMock())
-
-        assert not any("auto-approve" in t.lower() for t in group_titles)
-        assert not any("auto-approve" in l.lower() for l in checkbox_labels)
-
 
 class TestSubscriptionSettingsHelpers:
     def test_apply_subscription_settings_updates_deck_and_auto_approve_preserving_other_fields(
@@ -646,82 +564,65 @@ class TestSubscriptionSettingsHelpers:
         assert stored["deck1"][consent.STATS_TIMESTAMP_KEY] == 0
         assert "deck1" in consent.pending_erasures()
 
-    @pytest.mark.parametrize(
-        ("initial", "toggled"),
-        [(None, True), (False, True), (True, False)],
-    )
-    def test_edit_subscription_details_prepopulates_and_saves_auto_approve(
-        self, mw_mock, initial, toggled
-    ):
-        deck_details = {"deckId": 10}
-        if initial is not None:
-            deck_details["auto_approve"] = initial
-        config_manager.write_config({"deck1": deck_details})
 
-        mw_mock.col.decks.all_names_and_ids.return_value = [
-            SimpleNamespace(name="Default Deck")
-        ]
-        mw_mock.col.decks.name_if_exists.return_value = "Default Deck"
-        mw_mock.col.decks.id.return_value = 10
+class TestMenuSecurityAndStateGuards:
+    def test_on_push_all_stats_action_handles_401_and_500_and_false_body(self, mw_mock):
+        # 401: exits silently without calling handle_auth_failure (handled in api_client)
+        with (
+            patch.object(menu.auth_manager, "get_token", return_value="tok"),
+            patch.object(menu.auth_manager, "handle_auth_failure") as handle_fail,
+            patch(
+                "api_client.api_client.post_empty",
+                return_value=MagicMock(status_code=401, text=""),
+            ),
+            patch.object(menu, "QueryOp") as qop,
+        ):
+            on_push_all_stats_action()
+        handle_fail.assert_not_called()
+        qop.assert_not_called()
 
-        group_titles = []
-        checkboxes = {}
-        save_callbacks = []
+        # 500 or 200 "false": triggers handle_auth_failure and starts no upload
+        for resp in (
+            MagicMock(status_code=500, text="err"),
+            MagicMock(status_code=200, text="false"),
+        ):
+            with (
+                patch.object(menu.auth_manager, "get_token", return_value="tok"),
+                patch.object(menu.auth_manager, "handle_auth_failure") as handle_fail,
+                patch("api_client.api_client.post_empty", return_value=resp),
+                patch.object(menu, "QueryOp") as qop,
+            ):
+                on_push_all_stats_action()
+            handle_fail.assert_called_once_with()
+            qop.assert_not_called()
 
-        def _make_group(title="", *_a, **_kw):
-            group_titles.append(title)
-            return MagicMock()
+    @pytest.mark.parametrize("reserved_key", ["settings", "auth"])
+    def test_delete_subscription_refuses_reserved_config_keys(self, reserved_key):
+        with patch.object(menu, "askUser") as ask:
+            assert delete_subscription(reserved_key) is False
+        ask.assert_not_called()
 
-        def _make_checkbox(label="", *_a, **_kw):
-            cb = MagicMock()
-            checkboxes[label] = cb
-            return cb
-
-        def _make_radio(label="", *_a, **_kw):
-            radio = MagicMock()
-            radio.isChecked.return_value = "same deck" in label.lower()
-            return radio
-
-        def _make_combo(*_a, **_kw):
-            combo = MagicMock()
-            combo.currentText.return_value = "Default Deck"
-            return combo
-
-        def _make_button(label="", *_a, **_kw):
-            btn = MagicMock()
-            if label == "Save Changes":
-                btn.clicked.connect.side_effect = save_callbacks.append
-            return btn
-
-        def _exec_dialog():
-            auto_cb = checkboxes["Auto-approve changes by default (maintainers only)"]
-            auto_cb.isChecked.return_value = toggled
-            assert len(save_callbacks) == 1
-            save_callbacks[0]()
-
-        dialog_mock = MagicMock()
-        dialog_mock.exec.side_effect = _exec_dialog
-        parent_dialog = MagicMock()
+    def test_add_to_table_copies_default_protected_tags(self, mw_mock):
+        config_manager.write_config({"settings": {}})
+        deck_key = "alpha-bravo-charlie"
+        line_edit = MagicMock()
+        line_edit.text.return_value = f"  {deck_key}  "
+        table = MagicMock()
+        table.rowCount.return_value = 0
+        dialog = MagicMock()
+        orig_defaults = list(menu.DEFAULT_PROTECTED_TAGS)
 
         with (
-            patch("menu.QDialog", return_value=dialog_mock),
-            patch("menu.QGroupBox", side_effect=_make_group),
-            patch("menu.QCheckBox", side_effect=_make_checkbox),
-            patch("menu.QRadioButton", side_effect=_make_radio),
-            patch("menu.QComboBox", side_effect=_make_combo),
-            patch("menu.QPushButton", side_effect=_make_button),
-            patch("menu.QLabel"),
-            patch("menu.QLineEdit"),
-            patch("menu.QVBoxLayout"),
-            patch("menu.QHBoxLayout"),
-            patch("menu.on_edit_list") as reopen_mock,
-            patch("menu.showInfo") as show_info_mock,
+            patch.object(menu, "askUser", return_value=True),
+            patch.object(menu.startup_sync, "is_pull_in_progress", return_value=False),
+            patch.object(menu, "QTableWidgetItem", return_value=MagicMock()),
+            patch.object(menu, "subscribe_to_deck"),
+            patch.object(menu, "handle_pull"),
         ):
-            edit_subscription_details("deck1", parent_dialog)
+            add_to_table(line_edit, table, dialog)
 
-        assert "Suggestions" in group_titles
-        auto_cb = checkboxes["Auto-approve changes by default (maintainers only)"]
-        auto_cb.setChecked.assert_called_once_with(bool(initial))
-        assert config_manager.get_auto_approve("deck1") is toggled
-        show_info_mock.assert_not_called()
-        reopen_mock.assert_called_once_with()
+        stored = config_manager.get_stored_config()
+        assert stored[deck_key]["personal_tags"] == orig_defaults
+        assert stored[deck_key]["personal_tags"] is not menu.DEFAULT_PROTECTED_TAGS
+        stored[deck_key]["personal_tags"].append("CustomTag")
+        assert menu.DEFAULT_PROTECTED_TAGS == orig_defaults

@@ -1,23 +1,20 @@
-"""Tests for the media glue files: media_exporter, media_export, media_import.
+"""Tests for the media glue files: media_exporter and media_import.
 
 These modules sit between the export pipeline and the media manager.  The
-pure extraction functions (CSS/template media references) and the small
-config/file helpers are exercised directly; ``copy_content`` runs against a
-real temp filesystem.
+pure extraction functions (CSS/template media references) are exercised directly;
+``copy_content`` runs against a real temp filesystem.
 """
 
-from unittest.mock import patch
-
-import pytest
+from unittest.mock import MagicMock, patch
 
 from media_exporter import (
+    MediaExporter,
     gather_media_from_css,
     gather_media_from_template,
     gather_media_from_template_side,
     get_notetype_media,
 )
-from media_export import get_configured_exts, get_configured_search_field
-from media_import import copy_content, file_name_filter
+from media_import import copy_content
 
 
 class TestGatherMediaFromCss:
@@ -34,6 +31,10 @@ class TestGatherMediaFromCss:
     def test_ignores_non_underscore_files(self):
         css = 'url("normal.png") url("_kept.png")'
         assert gather_media_from_css(css) == ["_kept.png"]
+
+    def test_multiple_unquoted_urls_on_single_line(self):
+        css = ".a { background: url(_a.png) url(_b.png); }"
+        assert gather_media_from_css(css) == ["_a.png", "_b.png"]
 
     def test_no_media(self):
         assert gather_media_from_css("body { color: red; }") == []
@@ -77,24 +78,6 @@ class TestGetNotetypeMedia:
         assert "_two.mp3" in result
 
 
-class TestGetConfiguredExts:
-    def test_audio_only_returns_audio_exts(self):
-        with patch("media_export.AUDIO_EXTS", {"mp3", "ogg"}):
-            assert get_configured_exts({"audio_only": True}) == {"mp3", "ogg"}
-
-    def test_no_audio_only_returns_none(self):
-        assert get_configured_exts({"audio_only": False}) is None
-        assert get_configured_exts({}) is None
-
-
-class TestGetConfiguredSearchField:
-    def test_returns_configured_field(self):
-        assert get_configured_search_field({"search_in_field": "Front"}) == "Front"
-
-    def test_returns_none_when_unset(self):
-        assert get_configured_search_field({}) is None
-
-
 class TestCopyContent:
     def test_copies_files_to_media_dir(self, mw_mock, tmp_path):
         src = tmp_path / "src"
@@ -123,12 +106,79 @@ class TestCopyContent:
             assert copy_content(str(tmp_path / "nope")) == 0
 
 
-class TestFileNameFilter:
-    def test_builds_filter_from_pics_and_audio(self):
-        # file_name_filter lives in media_import and reads aqt.editor there
-        with patch("media_import.aqt") as mock_aqt:
-            mock_aqt.editor.pics = ["jpg", "png"]
-            mock_aqt.editor.audio = ["mp3", "ogg"]
-            result = file_name_filter()
-        assert result.startswith("Image & Audio Files (")
-        assert "*.jpg" in result and "*.mp3" in result
+class TestMediaExporterSafety:
+    def test_export_enforces_containment_extension_filter_and_symlink_blocks(
+        self, tmp_path
+    ):
+        media_dir = tmp_path / "media"
+        dest_dir = tmp_path / "dest"
+        outside_dir = tmp_path / "outside"
+        media_dir.mkdir()
+        dest_dir.mkdir()
+        outside_dir.mkdir()
+
+        (media_dir / "keep.png").write_bytes(b"png-bytes")
+        (media_dir / "skip.mp3").write_bytes(b"mp3-bytes")
+        (media_dir / "subdir.png").mkdir()
+        (outside_dir / "secret.png").write_bytes(b"secret")
+
+        col = MagicMock()
+        col.media.dir.return_value = str(media_dir)
+
+        class _StubExporter(MediaExporter):
+            def __init__(self, c, exts, lists):
+                self.col = c
+                self.field = None
+                self.exts = exts
+                self._lists = lists
+
+            def file_lists(self):
+                yield from self._lists
+
+        exporter = _StubExporter(
+            col,
+            {"png"},
+            [
+                [
+                    "keep.png",
+                    "keep.png",
+                    "skip.mp3",
+                    "subdir.png",
+                    "../outside/secret.png",
+                    "a/b.png",
+                    "a\\b.png",
+                    "bad\x00.png",
+                    ".",
+                    "..",
+                ]
+            ],
+        )
+        steps = list(exporter.export(dest_dir))
+        assert len(steps) == 1
+        assert steps[0][0] == 1
+        assert (dest_dir / "keep.png").read_bytes() == b"png-bytes"
+        assert not (dest_dir / "skip.mp3").exists()
+        assert not (dest_dir / "secret.png").exists()
+
+        # Symlink inside media_dir must not be exported
+        link = media_dir / "link.png"
+        dest_sym = tmp_path / "dest_sym"
+        dest_sym.mkdir()
+        exporter_sym = _StubExporter(col, None, [["link.png"]])
+        try:
+            link.symlink_to(outside_dir / "secret.png")
+            steps_sym = list(exporter_sym.export(dest_sym))
+            assert steps_sym == [(0, ["link.png"])]
+        except OSError:
+            from pathlib import Path
+
+            (media_dir / "link.png").write_bytes(b"dummy")
+            with patch.object(
+                Path,
+                "is_symlink",
+                autospec=True,
+                side_effect=lambda self: self.name == "link.png",
+            ):
+                steps_sym = list(exporter_sym.export(dest_sym))
+            assert steps_sym == [(0, ["link.png"])]
+        assert not (dest_sym / "link.png").exists()

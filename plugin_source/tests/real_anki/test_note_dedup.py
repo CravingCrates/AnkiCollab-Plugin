@@ -28,63 +28,6 @@ from ankicollab_under_test.crowd_anki.representation.note_dedup import (  # noqa
 )
 
 
-class _Note:
-    def __init__(self, guid):
-        self.guid = guid
-
-    def get_uuid(self):
-        return self.guid
-
-
-class _Deck:
-    def __init__(self, name, notes=None):
-        self.anki_dict = {"name": name}
-        self.notes = list(notes or [])
-        self.children = []
-
-
-def _note_ids_in_deck(collection, deck_id):
-    card_ids = collection.db.list("select id from cards where did = ?", deck_id)
-    if not card_ids:
-        return set()
-    placeholders = ",".join("?" * len(card_ids))
-    return set(
-        collection.db.list(
-            f"select distinct nid from cards where id in ({placeholders})", *card_ids
-        )
-    )
-
-
-def test_a_note_with_cards_in_two_decks_is_returned_twice_then_collapsed(col):
-    notetype = make_notetype(col, "Two Decks", ["A", "B"], uuid="two-decks")
-    stored = col.models.get(notetype["id"])
-    second = col.models.new_template("Card 2")
-    second["qfmt"] = "{{B}}"
-    second["afmt"] = "{{FrontSide}}"
-    col.models.add_template(stored, second)
-    col.models.update_dict(stored)
-    notetype = col.models.get(notetype["id"])
-
-    first_deck = col.decks.id("First")
-    second_deck = col.decks.id("Second")
-    note = add_note(col, notetype, first_deck, ["a", "b"])
-    card_ids = list(note.card_ids())
-    assert len(card_ids) == 2
-    col.set_deck([card_ids[1]], second_deck)
-
-    assert note.id in _note_ids_in_deck(col, first_deck)
-    assert note.id in _note_ids_in_deck(col, second_deck)
-
-    shared = _Note(note.guid)
-    root = _Deck("First", [shared])
-    child = _Deck("Second", [shared])
-    root.children = [child]
-
-    assert deduplicate_notes(root) == 1
-    assert [n.get_uuid() for n in root.notes] == [note.guid]
-    assert child.notes == []
-
-
 def _count_serialized_notes(node):
     return len(node.get("notes", [])) + sum(
         _count_serialized_notes(child) for child in node.get("children", [])

@@ -1,36 +1,10 @@
-"""Tests for miscellaneous crowd_anki/representation modules that previously
-had zero test references: benchmarking, json_serializable, deck_config."""
+"""Tests for miscellaneous crowd_anki/representation modules:
+json_serializable and deck_config."""
 
 import pytest
 
-from crowd_anki.representation import benchmarking
 from crowd_anki.representation.json_serializable import JsonSerializable
 from crowd_anki.representation.deck_config import DeckConfig
-
-
-class TestBenchmarkStats:
-    def setup_method(self):
-        benchmarking.BenchmarkStats.stats.clear()
-
-    def test_record_accumulates(self):
-        benchmarking.BenchmarkStats.record("foo", 1.5)
-        benchmarking.BenchmarkStats.record("foo", 0.5)
-        stats = benchmarking.BenchmarkStats.stats["foo"]
-        assert stats["calls"] == 2
-        assert stats["total_time"] == pytest.approx(2.0)
-
-    def test_benchmark_decorator_records_and_returns(self):
-        calls = []
-
-        @benchmarking.benchmark
-        def answer():
-            calls.append(1)
-            return 42
-
-        assert answer() == 42
-        assert calls == [1]
-        # One call recorded for the function (no positional args → plain name)
-        assert benchmarking.BenchmarkStats.stats["answer"]["calls"] == 1
 
 
 class _Concrete(JsonSerializable):
@@ -44,9 +18,11 @@ class _Concrete(JsonSerializable):
 class TestJsonSerializable:
     def test_flatten_applies_readable_names(self):
         obj = _Concrete(internal_key="hello")
+        obj.mod = 12345
+        obj.usn = 99
         flat = obj.flatten()
         assert flat["public_key"] == "hello"
-        # mod/usn are filtered out by the export filter
+        # Real mod/usn attributes on the instance are filtered out by the export filter
         assert "mod" not in flat and "usn" not in flat
 
     def test_default_json_roundtrip(self):
@@ -69,3 +45,27 @@ class TestDeckConfig:
         out = cfg.serialization_dict()
         assert out["name"] == "Default"
         assert out["id"] == 1
+
+    def test_save_to_collection_preserves_local_id(self):
+        from unittest.mock import MagicMock, patch
+
+        col = MagicMock()
+        local_cfg = {
+            "id": 42,
+            "name": "Local",
+            "crowdanki_uuid": "cfg-1",
+            "maxTaken": 30,
+        }
+        incoming = DeckConfig(
+            {"id": 9999, "name": "Remote", "crowdanki_uuid": "cfg-1", "maxTaken": 120}
+        )
+
+        with patch("crowd_anki.representation.deck_config.UuidFetcher") as fetcher_cls:
+            fetcher_cls.return_value.get_deck_config.return_value = local_cfg
+            incoming.save_to_collection(col)
+
+        assert local_cfg["id"] == 42
+        assert local_cfg["maxTaken"] == 120
+        assert local_cfg["name"] == "Remote"
+        assert incoming.anki_dict["id"] == 42
+        col.decks.update_config.assert_called_once_with(local_cfg)

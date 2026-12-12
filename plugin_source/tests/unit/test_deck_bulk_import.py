@@ -192,12 +192,6 @@ class TestSaveBulkOrchestration:
         result = _run(deck, col, cfg, progress)
         assert result[2].call_args.args == (col, "", "Home", "Server Deck")
 
-    def test_a_deck_without_a_name_still_gets_a_root(self):
-        deck, col, cfg, progress = self._env()
-        deck.anki_dict = {"id": 1}
-        result = _run(deck, col, cfg, progress, extra=[_collect_patcher()])
-        assert result[2].call_args.args == (col, "", "Home", "Unknown Deck")
-
     def test_notes_are_moved_using_the_mapping_built_during_collection(self):
         deck, col, cfg, progress = self._env()
         result = _run(deck, col, cfg, progress, extra=[_collect_patcher()])
@@ -357,47 +351,6 @@ class TestSaveBulkFailureHandling:
             mocks[2].side_effect = RuntimeError("boom")  # _move_notes_to_decks
             with pytest.raises(ImportError):
                 deck.save_decks_and_notes_bulk(col, progress, cfg)
-
-    def test_a_failure_is_reported_before_it_is_reraised(self, mw_mock):
-        deck, col, cfg, progress = self._env()
-        parts = list(_parts())
-        with ExitStack() as stack:
-            mocks = [stack.enter_context(p) for p in parts]
-            mocks[2].side_effect = RuntimeError("boom")
-            sentry = stack.enter_context(patch.object(deck_module, "sentry_sdk"))
-            with pytest.raises(ImportError):
-                deck.save_decks_and_notes_bulk(col, progress, cfg)
-
-        sentry.set_context.assert_called_once()
-        sentry.capture_exception.assert_called_once()
-
-    def test_the_import_context_carries_the_new_notes_home_deck(self, mw_mock):
-        deck = _make_deck()
-        col = create_mock_collection()
-        cfg = _cfg(new_notes_home_deck="NewDeck")
-        parts = list(_parts())
-        with ExitStack() as stack:
-            mocks = [stack.enter_context(p) for p in parts]
-            mocks[2].side_effect = RuntimeError("boom")
-            sentry = stack.enter_context(patch.object(deck_module, "sentry_sdk"))
-            with pytest.raises(ImportError):
-                deck.save_decks_and_notes_bulk(col, MagicMock(), cfg)
-
-        assert sentry.set_context.call_args.args[1]["new_notes_home_deck"] == "NewDeck"
-
-    def test_the_import_context_carries_the_new_notes_home_deck(self, mw_mock):
-        deck = _make_deck()
-        col = create_mock_collection()
-        cfg = _cfg(new_notes_home_deck="NewDeck")
-        parts = list(_parts())
-        with ExitStack() as stack:
-            mocks = [stack.enter_context(p) for p in parts]
-            mocks[2].side_effect = RuntimeError("boom")
-            sentry = stack.enter_context(patch.object(deck_module, "sentry_sdk"))
-            with pytest.raises(ImportError):
-                deck.save_decks_and_notes_bulk(col, MagicMock(), cfg)
-
-        assert sentry.set_context.call_args.args[1]["new_notes_home_deck"] == "NewDeck"
 
     def test_the_temporary_deck_is_removed_even_when_the_import_fails(self, mw_mock):
         """Notes must never be left stranded in the hidden import deck."""

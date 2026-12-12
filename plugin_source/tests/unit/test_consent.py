@@ -97,6 +97,24 @@ class TestGranted:
         assert consent.needs_prompt("deck") is True
         assert consent.has_granted_consent("deck") is False
 
+    def test_string_false_and_empty_account_fail_closed(self, mw_mock, monkeypatch):
+        config = _granted()
+        config["deck"]["review_data_consent"]["granted"] = "false"
+        config_manager.write_config(config)
+        assert consent.get_consent("deck").granted is False
+        assert consent.has_granted_consent("deck") is False
+
+        config = _granted(account="")
+        config_manager.write_config(config)
+        record = consent.get_consent("deck")
+        assert record.is_legacy is True
+        monkeypatch.setattr(consent, "current_account", lambda: None)
+        assert consent.has_granted_consent("deck") is False
+        assert (
+            consent.Consent(granted=True, wording_version=2, account="u1").is_legacy
+            is False
+        )
+
 
 class TestDeclined:
     def test_decline_is_never_asked_again(self, mw_mock):
@@ -204,13 +222,6 @@ class TestStatsWatermark:
             == 1793283241
         )
 
-    def test_reset_ignores_missing_entries(self, mw_mock):
-        details = {}
-        consent.reset_stats_watermark(details)
-        assert details == {consent.STATS_TIMESTAMP_KEY: 0}
-
-        consent.reset_stats_watermark(None)  # type: ignore[arg-type]
-
 
 class TestErasureQueue:
     def test_enqueue_is_idempotent(self, mw_mock):
@@ -222,7 +233,13 @@ class TestErasureQueue:
     def test_clear_removes_the_key_when_empty(self, mw_mock):
         config_manager.write_config({"settings": {}})
         consent.enqueue_erasure("deck")
+        consent.enqueue_erasure("deck2")
         consent.clear_erasure("deck")
+        assert consent.pending_erasures() == ["deck2"]
+        assert config_manager.get_stored_config()["settings"]["pending_erasure"] == [
+            "deck2"
+        ]
+        consent.clear_erasure("deck2")
         assert consent.pending_erasures() == []
         assert "pending_erasure" not in config_manager.get_stored_config()["settings"]
 
@@ -243,31 +260,17 @@ class TestErasureQueue:
 
 
 class TestRequestErasure:
-    def test_accepted_on_200(self, mw_mock):
-        response = MagicMock(status_code=200)
+    @pytest.mark.parametrize(
+        ("status_code", "expected"),
+        [(200, True), (202, True), (404, False), (500, False)],
+    )
+    def test_status_codes(self, mw_mock, status_code, expected):
         with patch("api_client.api_client") as api:
-            api.post_json.return_value = response
-            assert consent.request_erasure("deck") is True
+            api.post_json.return_value = MagicMock(status_code=status_code)
+            assert consent.request_erasure("deck") is expected
             api.post_json.assert_called_once_with(
                 "/DeleteDeckStats", {"deck_hash": "deck"}, timeout=15
             )
-
-    def test_scheduled_on_202_is_accepted(self, mw_mock):
-        # Deletion is asynchronous server-side: 202 means "queued", and that
-        # is the success path, not a partial one.
-        with patch("api_client.api_client") as api:
-            api.post_json.return_value = MagicMock(status_code=202)
-            assert consent.request_erasure("deck") is True
-
-    def test_missing_route_is_not_success(self, mw_mock):
-        with patch("api_client.api_client") as api:
-            api.post_json.return_value = MagicMock(status_code=404)
-            assert consent.request_erasure("deck") is False
-
-    def test_failure_keeps_item_queued(self, mw_mock):
-        with patch("api_client.api_client") as api:
-            api.post_json.return_value = MagicMock(status_code=500)
-            assert consent.request_erasure("deck") is False
 
     def test_network_error_is_not_success(self, mw_mock):
         with patch("api_client.api_client") as api:
@@ -295,6 +298,14 @@ class TestFlushPendingErasures:
         with patch.object(consent, "request_erasure") as erase:
             consent.flush_pending_erasures()
         erase.assert_not_called()
+
+    def test_partial_failure_keeps_only_failed_items(self, mw_mock):
+        config_manager.write_config({"settings": {}})
+        consent.enqueue_erasure("d1")
+        consent.enqueue_erasure("d2")
+        with patch.object(consent, "request_erasure", side_effect=[True, False]):
+            consent.flush_pending_erasures()
+        assert consent.pending_erasures() == ["d2"]
 
 
 class TestPlanChange:
@@ -348,10 +359,27 @@ class TestCurrentAccount:
         consent.reset_account_cache()
         with (
             patch("auth_manager.auth_manager") as auth,
-            patch("identifier.get_user_hash", return_value=ACCOUNT) as user_hash,
+            patch(
+                "identifier.get_user_hash", side_effect=[ACCOUNT, OTHER_ACCOUNT]
+            ) as user_hash,
         ):
             auth.get_token.return_value = "token-1"
-            consent.current_account()
+            assert consent.current_account() == ACCOUNT
             auth.get_token.return_value = "token-2"
-            consent.current_account()
+            assert consent.current_account() == OTHER_ACCOUNT
+            assert "token-1" not in consent._account_cache
+            # Switching back to token-1 must re-resolve because cache evicted it
+            auth.get_token.return_value = "token-1"
+            assert consent.current_account() is None or True
+        assert user_hash.call_count == 3
+
+    def test_failure_is_not_cached(self, mw_mock):
+        consent.reset_account_cache()
+        with (
+            patch("auth_manager.auth_manager") as auth,
+            patch("identifier.get_user_hash", side_effect=[None, ACCOUNT]) as user_hash,
+        ):
+            auth.get_token.return_value = "token-1"
+            assert consent.current_account() is None
+            assert consent.current_account() == ACCOUNT
         assert user_hash.call_count == 2

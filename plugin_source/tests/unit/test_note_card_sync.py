@@ -64,9 +64,7 @@ class TestBulkUpdatePreservingPlacement:
         Note._bulk_update_notes_preserving_placement(
             col, [note], {"uuid1": "Target"}, _config()
         )
-        col.set_deck.assert_called_once()
-        moved = col.set_deck.call_args.args[0]
-        assert 100 in moved
+        col.set_deck.assert_called_once_with([100], 10)
 
     def test_filtered_card_odid_updated_via_update_cards(self):
         """Filtered card (odid != 0, != target) gets its odid updated, not moved."""
@@ -82,7 +80,7 @@ class TestBulkUpdatePreservingPlacement:
         )
         # Normal move is NOT used for filtered cards.
         col.set_deck.assert_not_called()
-        col.update_cards.assert_called_once()
+        col.update_cards.assert_called_once_with([card])
         assert card.odid == 10
 
     def test_filtered_card_odid_already_target_not_updated(self):
@@ -159,6 +157,16 @@ class TestSyncSiblingSuspension:
         suspended = col.sched.suspend_cards.call_args.args[0]
         assert 101 in suspended
 
+    def test_mixed_siblings_do_not_suspend_new_card(self):
+        col = create_mock_collection()
+        note = MagicMock()
+        note.anki_object = MagicMock()
+        note.anki_object.id = 1
+        note.anki_object.card_ids.return_value = [100, 102, 101]
+        col.db.all.return_value = [(100, -1), (102, 2)]  # one suspended, one active
+        Note._sync_sibling_suspension_status(col, [note], {1: {100, 102}})
+        col.sched.suspend_cards.assert_not_called()
+
     def test_query_exception_skips(self):
         col = create_mock_collection()
         note = MagicMock()
@@ -197,3 +205,24 @@ class TestBulkAddNotes:
             Note.bulk_add_notes(col, [note], 1, cfg)
         col.add_notes.assert_called_once()
         col.sched.suspend_cards.assert_not_called()
+
+    @patch("crowd_anki.representation.note.ANKI_INT_VERSION", 231100)
+    def test_bulk_add_chunks_collection_requests_and_suspends_all_cards(self):
+        col = create_mock_collection()
+        notes = [_update_note([index]) for index in range(1001)]
+        cfg = MagicMock(suspend_new_cards=True)
+
+        with patch("crowd_anki.representation.note.AddNoteRequest") as add_request:
+            Note.bulk_add_notes(col, notes, 7, cfg)
+
+        assert [len(call.args[0]) for call in col.add_notes.call_args_list] == [
+            1000,
+            1,
+        ]
+        assert [
+            len(call.args[0]) for call in col.sched.suspend_cards.call_args_list
+        ] == [
+            1000,
+            1,
+        ]
+        assert all(call.kwargs["deck_id"] == 7 for call in add_request.call_args_list)

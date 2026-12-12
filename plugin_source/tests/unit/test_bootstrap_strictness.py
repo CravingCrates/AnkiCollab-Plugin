@@ -20,35 +20,20 @@ def strict_col():
     return FakeCol()
 
 
-def test_decks_rejects_unknown_method(strict_col):
+@pytest.mark.parametrize(
+    ("attr", "method"),
+    [
+        ("decks", "get_deck_that_does_not_exist"),
+        ("decks", "get_deck"),
+        ("models", "get_model_that_does_not_exist"),
+        ("db", "query_table_that_does_not_exist"),
+        ("tags", "purge_all_tags_that_do_not_exist"),
+        ("media", "upload_that_does_not_exist"),
+    ],
+)
+def test_collection_surfaces_reject_unknown_methods(strict_col, attr, method):
     with pytest.raises(AttributeError):
-        strict_col.decks.get_deck_that_does_not_exist()
-
-
-def test_models_rejects_unknown_method(strict_col):
-    with pytest.raises(AttributeError):
-        strict_col.models.get_model_that_does_not_exist()
-
-
-def test_db_rejects_unknown_method(strict_col):
-    with pytest.raises(AttributeError):
-        strict_col.db.query_table_that_does_not_exist()
-
-
-def test_tags_rejects_unknown_method(strict_col):
-    with pytest.raises(AttributeError):
-        strict_col.tags.purge_all_tags_that_do_not_exist()
-
-
-def test_media_rejects_unknown_method(strict_col):
-    with pytest.raises(AttributeError):
-        strict_col.media.upload_that_does_not_exist()
-
-
-def test_typo_style_call_is_caught(strict_col):
-    """The exact class of bug from the audit: col.decks.get_deck(...)."""
-    with pytest.raises(AttributeError):
-        strict_col.decks.get_deck(1)
+        getattr(getattr(strict_col, attr), method)()
 
 
 def test_real_methods_remain_configureable(strict_col):

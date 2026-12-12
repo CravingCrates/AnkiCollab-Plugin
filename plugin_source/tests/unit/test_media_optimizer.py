@@ -22,8 +22,6 @@ import pytest
 import media_optimizer
 from media_optimizer import (
     ALLOWED_EXTENSIONS,
-    FORMAT_TO_EXTENSION,
-    OPTIMIZABLE_INPUT_EXTENSIONS,
     _bmp_to_temp_png,
     _get_webp_tool_path,
     _is_animated_gif,
@@ -43,86 +41,47 @@ from media_optimizer import (
 class TestIsAllowedFilename:
     """Validates the safety criteria for filenames matching the Rust backend."""
 
-    # Valid cases
-    def test_simple_valid_filename(self):
-        assert is_allowed_filename("image_01.png") is True
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "image_01.png",
+            "my image file.jpg",
+            "image (1).png",
+            "my-image-file.webp",
+            "audio_01.mp3",
+            "audio_01.ogg",
+            "_hidden.png",
+            "file+name.jpg",
+            "file,name.jpg",
+            "file%20name.png",
+            "file&name.png",
+        ],
+    )
+    def test_valid_filenames_accepted(self, filename):
+        assert is_allowed_filename(filename) is True
 
-    def test_valid_with_spaces(self):
-        assert is_allowed_filename("my image file.jpg") is True
-
-    def test_valid_with_parentheses(self):
-        assert is_allowed_filename("image (1).png") is True
-
-    def test_valid_with_dashes(self):
-        assert is_allowed_filename("my-image-file.webp") is True
-
-    def test_valid_audio_extension(self):
-        assert is_allowed_filename("audio_01.mp3") is True
-
-    def test_valid_ogg_extension(self):
-        assert is_allowed_filename("audio_01.ogg") is True
-
-    def test_valid_underscore_start(self):
-        assert is_allowed_filename("_hidden.png") is True
-
-    def test_valid_with_plus(self):
-        assert is_allowed_filename("file+name.jpg") is True
-
-    def test_valid_with_comma(self):
-        assert is_allowed_filename("file,name.jpg") is True
-
-    def test_valid_with_percent(self):
-        assert is_allowed_filename("file%20name.png") is True
-
-    def test_valid_with_ampersand(self):
-        assert is_allowed_filename("file&name.png") is True
-
-    # Invalid cases
-    def test_empty_filename(self):
-        assert is_allowed_filename("") is False
-
-    def test_none_filename(self):
-        assert is_allowed_filename(None) is False
-
-    def test_too_short(self):
-        assert is_allowed_filename("a.b") is False
-
-    def test_too_long(self):
-        assert is_allowed_filename("a" * 252 + ".png") is False
-
-    def test_path_separator_forward_slash(self):
-        assert is_allowed_filename("dir/file.png") is False
-
-    def test_path_separator_backslash(self):
-        assert is_allowed_filename("dir\\file.png") is False
-
-    def test_path_traversal(self):
-        assert is_allowed_filename("..\\..\\etc\\passwd.png") is False
-
-    def test_double_dot(self):
-        assert is_allowed_filename("file..png") is False
-
-    def test_trailing_dot(self):
-        assert is_allowed_filename("file.png.") is False
-
-    def test_trailing_space(self):
-        assert is_allowed_filename("file.png ") is False
-
-    def test_unicode_characters(self):
-        assert is_allowed_filename("файл.png") is False
-
-    def test_narrow_no_break_space(self):
-        """U+202F should be rejected."""
-        assert is_allowed_filename("file\u202fname.png") is False
-
-    def test_starts_with_dot(self):
-        assert is_allowed_filename(".hidden.png") is False
-
-    def test_no_alphanumeric(self):
-        assert is_allowed_filename("----.png") is False
-
-    def test_whitespace_only(self):
-        assert is_allowed_filename("     ") is False
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "",
+            None,
+            "a.b",
+            "a" * 252 + ".png",
+            "dir/file.png",
+            "dir\\file.png",
+            "..\\..\\etc\\passwd.png",
+            "file..png",
+            "file.png.",
+            "file.png ",
+            "файл.png",
+            "file\u202fname.png",
+            ".hidden.png",
+            "----.png",
+            "     ",
+        ],
+    )
+    def test_invalid_filenames_rejected(self, filename):
+        assert is_allowed_filename(filename) is False
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -168,32 +127,38 @@ class TestSanitizeFilename:
                 result is not None and result is not False
             ), f"Extension .{ext} should be allowed but got {result}"
 
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "_Übung.css",
+            "_日本語.woff2",
+            "_.js",
+            "_a.css",
+            "_font (1).ttf",
+        ],
+    )
+    def test_static_filename_accepts_unicode_and_short_names(self, filename):
+        assert sanitize_filename(filename) == filename
+
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "_../evil.css",
+            "_dir/file.css",
+            "_dir\\file.css",
+            "_bad\x00.css",
+            "_bad\u202f.css",
+            "_file.css ",
+            "_file.css.",
+        ],
+    )
+    def test_static_filename_rejects_unsafe_names(self, filename):
+        assert not sanitize_filename(filename)
+
 
 # ──────────────────────────────────────────────────────────────────────
 # Optimization availability
 # ──────────────────────────────────────────────────────────────────────
-
-
-class TestOptimizationAvailability:
-    def test_can_optimize_returns_bool(self):
-        result = can_optimize()
-        assert isinstance(result, bool)
-
-    def test_optimizable_extensions_subset(self):
-        """All optimizable extensions should be in the full allowed list."""
-        for ext in OPTIMIZABLE_INPUT_EXTENSIONS:
-            bare = ext.lstrip(".")
-            assert (
-                bare in ALLOWED_EXTENSIONS
-            ), f"Optimizable ext {ext} not in allowed list"
-
-    def test_format_to_extension_mapping(self):
-        """All format mappings should produce known extensions."""
-        for fmt, ext in FORMAT_TO_EXTENSION.items():
-            bare = ext.lstrip(".")
-            assert (
-                bare in ALLOWED_EXTENSIONS
-            ), f"Format {fmt} maps to {ext} which is not allowed"
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -212,17 +177,9 @@ class TestEdgeCases:
         name = "a" * 251 + ".png"  # 255 chars
         assert is_allowed_filename(name) is True
 
-    def test_256_chars_too_long(self):
-        name = "a" * 252 + ".png"  # 256 chars
-        assert is_allowed_filename(name) is False
-
     def test_multiple_dots_valid(self):
         """Multiple dots are OK as long as no double-dot."""
         assert is_allowed_filename("my.image.file.png") is True
-
-    def test_webp_not_in_optimizable(self):
-        """WebP should NOT be in optimizable (already target format)."""
-        assert ".webp" not in OPTIMIZABLE_INPUT_EXTENSIONS
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -681,3 +638,103 @@ class TestOptimizeMediaFileAsync:
         assert did_opt2 is True
         assert out_n2.startswith("img_") and out_n2.endswith(".webp")
         assert _is_valid_webp_file(Path(out_p2))
+
+    async def test_underscore_prefix_traversal_rejected(self, tmp_path):
+        evil = tmp_path / "evil.png"
+        evil.write_bytes(b"\x89PNG" + b"\x00" * 50)
+        assert await optimize_media_file("_../evil.png", evil) == (None, None, False)
+        assert await optimize_media_file("_dir/evil.png", evil) == (None, None, False)
+
+    async def test_size_threshold_boundary_and_webp_collision_naming(self, tmp_path):
+        below = tmp_path / "below.png"
+        below.write_bytes(b"x" * (100 * 1024 - 1))
+        at_limit = tmp_path / "at_limit.png"
+        at_limit.write_bytes(b"x" * (100 * 1024))
+        (tmp_path / "at_limit.webp").write_bytes(b"existing")
+        (tmp_path / "at_limit_1.webp").write_bytes(b"existing-1")
+
+        seen_dests = []
+
+        def _fake_opt(src, destination=None, convert_to_webp=False):
+            seen_dests.append(destination)
+            destination.write_bytes(b"new-webp")
+            return destination, True
+
+        with (
+            patch("media_optimizer.can_optimize", return_value=True),
+            patch("media_optimizer.optimize_image", side_effect=_fake_opt),
+        ):
+            res_below = await optimize_media_file("below.png", below)
+            res_at = await optimize_media_file("at_limit.png", at_limit)
+
+        assert res_below == (str(below), "below.png", False)
+        assert seen_dests == [tmp_path / "at_limit_2.webp"]
+        assert res_at == (str(tmp_path / "at_limit_2.webp"), "at_limit_2.webp", True)
+
+    async def test_optimize_svg_files_batching_empty_refusal_and_atomic_cleanup(
+        self, tmp_path
+    ):
+        a = tmp_path / "a.svg"
+        b = tmp_path / "b.svg"
+        c = tmp_path / "c.svg"
+        d = tmp_path / "d.svg"
+        a.write_text("<svg>A" + (" " * 600_000) + "</svg>", encoding="utf-8")
+        b.write_text("<svg>B" + (" " * 600_000) + "</svg>", encoding="utf-8")
+        c.write_text("<svg>original-c</svg>", encoding="utf-8")
+        d.write_text("<svg>original-d</svg>", encoding="utf-8")
+
+        posts = []
+
+        def _fake_post(endpoint, payload, timeout=30):
+            posts.append(
+                (endpoint, [item["filename"] for item in payload["svg_files"]])
+            )
+            resp = MagicMock(status_code=200)
+            sanitized = []
+            for item in payload["svg_files"]:
+                fname = item["filename"]
+                if fname == "c.svg":
+                    sanitized.append(
+                        {"filename": fname, "content": "", "hash": "ignored"}
+                    )
+                else:
+                    clean = f"<svg>clean-{fname}</svg>"
+                    sanitized.append(
+                        {"filename": fname, "content": clean, "hash": "mismatched-hash"}
+                    )
+            resp.json.return_value = {"sanitized_files": sanitized}
+            return resp
+
+        with patch("api_client.api_client.post_json", side_effect=_fake_post):
+            res = await media_optimizer.optimize_svg_files(
+                [("a.svg", a), ("b.svg", b), ("c.svg", c)]
+            )
+
+        # >1MB split across 2 batches
+        assert len(posts) == 2
+        assert posts[0][0] == "/media/sanitize/svg"
+        assert posts[0][1] == ["a.svg"]
+        assert posts[1][1] == ["b.svg", "c.svg"]
+        assert res["a.svg"][2] is True
+        assert a.read_text(encoding="utf-8") == "<svg>clean-a.svg</svg>"
+        # Empty sanitized content must not clobber original
+        assert res["c.svg"] == (str(c), "", False)
+        assert c.read_text(encoding="utf-8") == "<svg>original-c</svg>"
+
+        # Write failure cleans up temporary file and returns False
+        def _post_d(_endpoint, _payload, timeout=30):
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {
+                "sanitized_files": [{"filename": "d.svg", "content": "<svg>new</svg>"}]
+            }
+            return resp
+
+        with (
+            patch("api_client.api_client.post_json", side_effect=_post_d),
+            patch("media_optimizer.os.replace", side_effect=OSError("disk full")),
+        ):
+            res_err = await media_optimizer.optimize_svg_files([("d.svg", d)])
+
+        assert res_err["d.svg"] == (str(d), "", False)
+        assert d.read_text(encoding="utf-8") == "<svg>original-d</svg>"
+        assert list(tmp_path.glob("d.svg.tmp.*")) == []

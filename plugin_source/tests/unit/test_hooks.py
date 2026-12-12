@@ -8,6 +8,7 @@ note IDs are included in the removal request — same rigor as the path-traversa
 test for import destinations.
 """
 
+import struct
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,10 +22,7 @@ from tests.mocks import spy_config_writes  # noqa: F401 (used in config tests)
 from hooks import (
     _get_linked_base_hashes,
     _get_protected_fields_from_tags,
-    _get_shortcut,
-    _shortcut_display,
     remove_notes,
-    request_note_removal,
 )
 
 # Matches var_defs.PREFIX_PROTECTED_FIELDS
@@ -266,78 +264,198 @@ class TestRemoveNotes:
         mock_guids.assert_not_called()
         mock_delete.assert_not_called()
 
-    def test_request_note_removal_delegates_to_remove_notes(self, mw_mock):
+
+def test_hooks_delegation_and_non_blocking_manual_update(mw_mock):
+    import startup_sync
+
+    with patch.object(startup_sync, "on_profile_opened") as opened:
+        hooks.autoUpdate()
+    opened.assert_called_once_with()
+
+    call_order = []
+    with (
+        patch.object(
+            startup_sync,
+            "on_profile_will_close",
+            side_effect=lambda: call_order.append("startup_sync"),
+        ),
+        patch("main.media_manager") as mm,
+    ):
+
+        async def _close():
+            call_order.append("media_manager")
+
+        mm.close = _close
+        hooks.onProfileWillClose()
+    assert call_order == ["startup_sync", "media_manager"]
+
+    with patch.object(startup_sync, "register_hooks") as reg:
+        hooks.hooks_init()
+    reg.assert_called_once_with()
+
+    # Logged out: no network, tooltip only when not silent
+    with (
+        patch.object(hooks.auth_manager, "has_stored_token", return_value=False),
+        patch.object(hooks, "handle_pull") as hp,
+        patch.object(hooks.aqt.utils, "tooltip") as tooltip,
+    ):
+        hooks.async_update(False)
+        tooltip.assert_called_once()
+        hooks.async_update(True)
+        tooltip.assert_called_once()
+    hp.assert_not_called()
+
+    # Logged in: delegates to handle_pull with validate_token=True, zero main-thread CheckUserToken
+    with (
+        patch.object(hooks.auth_manager, "has_stored_token", return_value=True),
+        patch.object(hooks, "handle_pull") as hp,
+        patch("api_client.api_client.post_empty") as post_empty,
+    ):
+        hooks.async_update(False)
+    post_empty.assert_not_called()
+    hp.assert_called_once_with(None, False, validate_token=True)
+
+
+class TestHooksSecurityAndDimensions:
+    def test_open_note_on_ankicollab_validates_url_host_and_scheme(self, mw_mock):
+        from urllib.parse import urlparse
+
+        note = MagicMock()
+        note.cards.return_value = [MagicMock()]
+        mw_mock.col.get_note.return_value = note
+        trusted = urlparse(hooks.WEBSITE_BASE_URL)
+        trusted_scheme = trusted.scheme
+        trusted_host = trusted.netloc
+
         with (
-            patch("hooks.remove_notes") as mock_remove,
-            patch("hooks.showInfo") as mock_show,
+            patch("hooks.get_note_guid_from_id", return_value="g1"),
+            patch("hooks.get_deck_hash_from_card", return_value=("dh", None)),
+            patch("hooks.webbrowser.open") as wb_open,
         ):
-            request_note_removal(None, [5])
-            mock_remove.assert_called_once_with([5], None)
-            mock_show.assert_not_called()
+            for bad_url in (
+                "https://evil.example/review",
+                "javascript:alert(1)",
+                f"https://{trusted_host}.evil.com/review",
+                (
+                    f"http://{trusted_host}/review"
+                    if trusted_scheme == "https"
+                    else "ftp://host/x"
+                ),
+            ):
+                resp = MagicMock(status_code=200)
+                resp.json.return_value = {"url": bad_url}
+                with patch("api_client.api_client.post_json", return_value=resp):
+                    hooks._open_note_on_ankicollab(1)
+            wb_open.assert_not_called()
 
-    def test_request_note_removal_empty_selection(self, mw_mock):
+            good_url = f"{trusted_scheme}://app.{trusted_host}/review/123"
+            resp_ok = MagicMock(status_code=200)
+            resp_ok.json.return_value = {"url": good_url}
+            with patch("api_client.api_client.post_json", return_value=resp_ok):
+                hooks._open_note_on_ankicollab(1)
+            wb_open.assert_called_once_with(good_url)
+
+    def test_remove_notes_skips_cardless_and_no_local_delete_on_http_error(
+        self, mw_mock
+    ):
+        import requests
+
+        cardless = MagicMock()
+        cardless.cards.return_value = []
+        valid = MagicMock()
+        valid.cards.return_value = [MagicMock()]
+        mw_mock.col.get_note.side_effect = lambda nid: cardless if nid == 1 else valid
+
         with (
-            patch("hooks.remove_notes") as mock_remove,
-            patch("hooks.showInfo") as mock_show,
+            patch("hooks.auth_manager.is_logged_in", return_value=True),
+            patch("hooks.showInfo") as show_info,
+            patch("api_client.api_client.post_json") as post_json,
         ):
-            request_note_removal(None, [])
-            mock_remove.assert_not_called()
-            mock_show.assert_called_once()
+            mw_mock.col.get_note.side_effect = lambda nid: cardless
+            remove_notes([1])
+        show_info.assert_called_once()
+        post_json.assert_not_called()
 
-
-class TestShortcutConfigHelpers:
-    """Config lookup and display formatting for the keyboard shortcuts."""
-
-    def _configure(self, mw_mock, settings):
-        config_manager.write_config({"settings": settings})
-
-    def test_get_shortcut_returns_configured_value(self, mw_mock):
-        self._configure(mw_mock, {"shortcut_update_decks": "Ctrl+Alt+U"})
-        assert _get_shortcut("update_decks") == "Ctrl+Alt+U"
-
-    def test_get_shortcut_empty_when_missing(self, mw_mock):
-        self._configure(mw_mock, {})
-        assert _get_shortcut("update_decks") == ""
-
-    def test_get_shortcut_empty_when_no_config(self, mw_mock):
-        config_manager.write_config({})
-        assert _get_shortcut("bulk_suggest") == ""
-
-    def test_shortcut_display_empty_without_config(self, mw_mock):
-        self._configure(mw_mock, {})
-        assert _shortcut_display("update_decks") == ""
-
-    def test_shortcut_display_native_text(self, mw_mock, monkeypatch):
-        self._configure(mw_mock, {"shortcut_update_decks": "Ctrl+Alt+U"})
-        monkeypatch.setattr(hooks, "QKeySequence", _fake_qkeysequence(native="⌃⌥U"))
-        assert _shortcut_display("update_decks") == "⌃⌥U"
-
-    def test_shortcut_display_empty_when_unparseable(self, mw_mock, monkeypatch):
-        self._configure(mw_mock, {"shortcut_update_decks": "not-a-shortcut"})
-        monkeypatch.setattr(hooks, "QKeySequence", _fake_qkeysequence(empty=True))
-        assert _shortcut_display("update_decks") == ""
-
-
-class TestMakeNewCard:
-    def _run(self, mw_mock, checked):
-        window = MagicMock()
-        window.ankicollab_suggest_checkbox.isChecked.return_value = checked
-        mw_mock.add_cards_dialog = window
-        note = SimpleNamespace(id=5)
+        mw_mock.col.get_note.side_effect = lambda nid: cardless if nid == 1 else valid
         with (
-            patch("hooks.auth_manager") as auth,
-            patch("hooks.suggest_notes") as suggest,
+            patch("hooks.auth_manager.is_logged_in", return_value=True),
+            patch("hooks.get_deck_hash_from_card", return_value=("dh", None)),
+            patch("hooks.get_guids_from_noteids", return_value=["g2"]),
+            patch("hooks.get_commit_info", return_value=(11, "reason", None)),
+            patch("hooks.showInfo") as show_info,
+            patch("hooks.delete_notes") as delete_notes,
+            patch(
+                "api_client.api_client.post_json",
+                side_effect=requests.RequestException("server down"),
+            ) as post_json,
         ):
-            auth.is_logged_in.return_value = True
-            hooks.make_new_card(note)
-        return window, suggest
+            remove_notes([1, 2])
+        assert post_json.call_args.args[1]["note_guids"] == ["g2"]
+        show_info.assert_called_once()
+        delete_notes.assert_not_called()
 
-    def test_a_ticked_add_window_suggests_and_is_told_which_window(self, mw_mock):
-        window, suggest = self._run(mw_mock, checked=True)
+    def test_protect_fields_handler_keeps_unrelated_protect_custom_tag(self, mw_mock):
+        note = _FakeNote(
+            [
+                "AnkiCollab_Protect",
+                "AnkiCollab_Protect::Old",
+                "AnkiCollab_Protect_Custom",
+                "keep",
+            ],
+            fields=("Front", "Back"),
+        )
+        note.mid = 1
+        mw_mock.col.get_note.return_value = note
+        mw_mock.col.add_custom_undo_entry = MagicMock(return_value=7)
+        mw_mock.col.update_notes = MagicMock()
+        mw_mock.col.merge_undo_entries = MagicMock()
+        browser = MagicMock()
+        dialog = MagicMock()
+        dialog.exec.return_value = hooks.QDialog.DialogCode.Accepted
+        dialog.get_selected_fields.return_value = (["Front"], False)
 
-        suggest.assert_called_once_with([5], 6, add_cards_window=window)
+        def _run_immediately(*, task, on_done, label):
+            task()
 
-    def test_an_unticked_add_window_suggests_nothing(self, mw_mock):
-        _window, suggest = self._run(mw_mock, checked=False)
+        mw_mock.taskman.with_progress.side_effect = _run_immediately
+        with patch("hooks.ProtectFieldsDialog", return_value=dialog):
+            hooks.protect_fields_handler(browser, [1])
 
-        suggest.assert_not_called()
+        assert "AnkiCollab_Protect_Custom" in note.tags
+        assert "keep" in note.tags
+        assert "AnkiCollab_Protect" not in note.tags
+        assert "AnkiCollab_Protect::Old" not in note.tags
+        assert "AnkiCollab_Protect::Front" in note.tags
+
+    def test_hk_get_image_dimensions_parses_vp8_vp8l_vp8x_and_rejects_truncated(
+        self, tmp_path
+    ):
+        vp8 = tmp_path / "lossy.webp"
+        vp8.write_bytes(
+            b"RIFF\x00\x00\x00\x00WEBPVP8 "
+            + b"\x00" * 10
+            + struct.pack("<HH", 640, 480)
+        )
+        assert hooks.hk_get_image_dimensions(str(vp8)) == (640, 480)
+
+        vp8x = tmp_path / "ext.webp"
+        vp8x.write_bytes(
+            b"RIFF\x00\x00\x00\x00WEBPVP8X"
+            + b"\x00" * 8
+            + struct.pack("<I", 1023)[:3]
+            + struct.pack("<I", 767)[:3]
+        )
+        assert hooks.hk_get_image_dimensions(str(vp8x)) == (1024, 768)
+
+        vp8l = tmp_path / "lossless.webp"
+        vp8l.write_bytes(
+            b"RIFF\x00\x00\x00\x00WEBPVP8L"
+            + b"\x00" * 5
+            + bytes([0x2C, 0x01 | 0x80, 50, 0])
+        )
+        assert hooks.hk_get_image_dimensions(str(vp8l)) == (301, 203)
+
+        trunc = tmp_path / "trunc.webp"
+        trunc.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+        with pytest.raises(ValueError, match="Unsupported WebP file"):
+            hooks.hk_get_image_dimensions(str(trunc))

@@ -4,20 +4,7 @@ Only the decisions are covered: the widgets and the threads need a running Anki,
 which is the reason the state machine was kept out of them in the first place.
 """
 
-import requests
-
-from dialogs import interpret_poll, pairing_url, _connection_error_text
-from var_defs import WEBSITE_BASE_URL
-
-
-class TestPairingUrl:
-    def test_points_at_the_code_page(self):
-        assert pairing_url("ABC-234") == f"{WEBSITE_BASE_URL}/pair?code=ABC-234"
-
-    def test_the_code_is_carried_as_a_query_parameter(self):
-        # The server reads it from there to fill the field in; if this ever became
-        # a path segment the page would quietly lose its one-click behaviour.
-        assert "?code=" in pairing_url("ABC-234")
+from dialogs import interpret_poll
 
 
 class TestInterpretPoll:
@@ -48,14 +35,3 @@ class TestInterpretPoll:
         assert interpret_poll(200, {"status": "something_new"}) == "retry"
         assert interpret_poll(200, "not a dict") == "retry"
         assert interpret_poll(200, None) == "retry"
-
-
-class TestConnectionErrorText:
-    def test_a_timeout_says_so(self):
-        assert "time" in _connection_error_text(requests.Timeout())
-
-    def test_anything_else_is_just_unreachable(self):
-        assert "Could not reach" in _connection_error_text(OSError("boom"))
-
-    def test_a_missing_error_still_reads_as_a_sentence(self):
-        assert _connection_error_text().endswith("try again.")

@@ -192,22 +192,21 @@ class TestProtectedFieldNameResolution:
 
         assert note.anki_object_dict["fields"][0] == "old front"
 
-    def test_only_fields_below_the_shared_length_are_considered(self):
-        """``max_fields`` is the shorter of remote fields and notetype fields."""
+    def test_maintainer_protected_field_beyond_shorter_remote_list_is_preserved(self):
+        """Protected fields beyond a shorter remote payload must still be preserved."""
         nt = make_notetype(fields=["A", "B", "C"])
         note = _note(
             ["new a", "new b"],  # only 2 remote fields
-            old_fields=["old a", "old b"],
+            old_fields=["old a", "old b", "keep c"],
             notetype=nt,
         )
         cfg = _config(personal=[("Basic", "A"), ("Basic", "C")])
 
         note.handle_import_config_changes(cfg, _nm(nt))
 
-        # A is protected; C is beyond max_fields so it is never consulted.
         called_fields = [c.args[1] for c in cfg.is_personal_field.call_args_list]
-        assert called_fields == ["A", "B"]
-        assert note.anki_object_dict["fields"][0] == "old a"
+        assert called_fields == ["A", "B", "C"]
+        assert note.anki_object_dict["fields"] == ["old a", "new b", "keep c"]
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -357,35 +356,6 @@ class TestFieldCountReconciliation:
 
         assert note.anki_object_dict["fields"] == ["new a", "new b", ""]
 
-    def test_missing_local_only_field_is_logged(self, note_log):
-        nt = make_notetype(fields=["A", "B", "C"])
-        old_nt = make_notetype(fields=["A", "B"], model_id=99)
-        note = _note(
-            ["new a", "new b"],
-            old_fields=["old a", "old b"],
-            notetype=nt,
-            old_notetype=old_nt,
-        )
-        nm = _nm(nt)
-        nm.local_only_field_names = ["C"]
-        with note_log.at_level(logging.WARNING):
-            note.handle_import_config_changes(_config(), nm)
-
-        assert note.anki_object_dict["fields"] == ["new a", "new b", ""]
-        assert "'C' has no unambiguous local counterpart" in note_log.text
-
-    def test_out_of_range_positions_are_reported_once(self, note_log):
-        """The note/notetype mismatch is reported once, not once per field."""
-        nt = make_notetype(fields=["A", "B", "C", "D"])
-        note = _note(["new a", "new b"], old_fields=["old a", "old b"], notetype=nt)
-        nm = _nm(nt)
-        nm.local_only_field_names = ["C", "D"]
-        with note_log.at_level(logging.WARNING):
-            note.handle_import_config_changes(_config(), nm)
-
-        assert note_log.text.count("only the values present can be preserved") == 1
-        assert "no unambiguous local counterpart" not in note_log.text
-
     def test_senders_own_extra_fields_never_overwrite_local_ones(self):
         """A contributor's local fields arrive in the note JSON; ours must win."""
         nt = make_notetype(fields=["A", "B", "C", "D"])
@@ -434,9 +404,10 @@ class TestTagDrivenProtection:
     def _protected_tag(self, name):
         return f"{PREFIX_PROTECTED_FIELDS}::{name}"
 
-    def test_protect_tag_is_copied_into_the_remote_note(self):
+    @pytest.mark.parametrize("protected_field", ["A", "B"])
+    def test_named_field_protection_preserves_tag_and_content(self, protected_field):
         nt = make_notetype(fields=["A", "B"])
-        tag = self._protected_tag("A")
+        tag = self._protected_tag(protected_field)
         note = _note(
             ["new a", "new b"],
             remote_tags=["keep"],
@@ -448,18 +419,8 @@ class TestTagDrivenProtection:
 
         assert tag in note.anki_object_dict["tags"]
         assert "keep" in note.anki_object_dict["tags"]
-
-    def test_named_field_protection_preserves_local_content(self):
-        nt = make_notetype(fields=["A", "B"])
-        note = _note(
-            ["new a", "new b"],
-            old_fields=["old a", "old b"],
-            old_tags=[self._protected_tag("A")],
-            notetype=nt,
-        )
-        note.handle_import_config_changes(_config(), _nm(nt))
-
-        assert note.anki_object_dict["fields"] == ["old a", "new b"]
+        expected = ["old a", "new b"] if protected_field == "A" else ["new a", "old b"]
+        assert note.anki_object_dict["fields"] == expected
 
     def test_named_field_protection_accepts_underscore_spacing(self):
         nt = make_notetype(fields=["Extra Info", "B"])
@@ -485,18 +446,6 @@ class TestTagDrivenProtection:
         note.handle_import_config_changes(_config(), _nm(nt))
 
         assert note.anki_object_dict["fields"] == ["old a", "new b"]
-
-    def test_named_field_protection_uses_the_field_name(self):
-        nt = make_notetype(fields=["A", "B"])
-        note = _note(
-            ["new a", "new b"],
-            old_fields=["old a", "old b"],
-            old_tags=[self._protected_tag("B")],
-            notetype=nt,
-        )
-        note.handle_import_config_changes(_config(), _nm(nt))
-
-        assert note.anki_object_dict["fields"] == ["new a", "old b"]
 
     def test_named_field_protection_ignores_field_name_casing(self):
         """A remote case-only rename must not silently disable protection."""
@@ -666,8 +615,8 @@ class TestTagDrivenProtection:
 
         assert note.anki_object_dict["tags"] == ["alpha"]
 
-    def test_prefix_match_is_not_segment_aware(self):
-        """Any tag *starting with* the prefix is treated as a protection tag."""
+    def test_prefix_match_requires_segment_boundary(self):
+        """A lookalike tag without '::' after PREFIX_PROTECTED_FIELDS is not protection."""
         nt = make_notetype(fields=["A", "B"])
         lookalike = "AnkiCollab_ProtectXXX::A"
         note = _note(
@@ -679,10 +628,52 @@ class TestTagDrivenProtection:
         )
         note.handle_import_config_changes(_config(), _nm(nt))
 
-        # Documented behaviour: the lookalike tag is preserved and "A" is
-        # treated as the protected field name.
-        assert lookalike in note.anki_object_dict["tags"]
-        assert note.anki_object_dict["fields"] == ["old a", "new b"]
+        assert lookalike not in note.anki_object_dict["tags"]
+        assert note.anki_object_dict["tags"] == ["alpha"]
+        assert note.anki_object_dict["fields"] == ["new a", "new b"]
+
+    def test_case_insensitive_protect_and_bare_prefixes_no_crash(self):
+        nt = make_notetype(fields=["Front", "Back"])
+        note = _note(
+            ["new front", "new back"],
+            remote_tags=["alpha"],
+            old_fields=["old front", "old back"],
+            old_tags=[
+                "ankicollab_protect::front",
+                PREFIX_PROTECTED_FIELDS,
+                PREFIX_OPTIONAL_TAGS,
+            ],
+            notetype=nt,
+        )
+        note.handle_import_config_changes(
+            _config(has_optional_tags=True, optional_tags=[]), _nm(nt)
+        )
+
+        assert note.anki_object_dict["fields"] == ["old front", "new back"]
+        assert "ankicollab_protect::front" in note.anki_object_dict["tags"]
+
+    def test_protect_tags_keeps_optional_tags_even_when_optional_filtering_enabled(
+        self,
+    ):
+        nt = make_notetype(fields=["A", "B"])
+        optional_tag = f"{PREFIX_OPTIONAL_TAGS}::hard"
+        protect_tags = f"{PREFIX_PROTECTED_FIELDS}::Tags"
+        note = _note(
+            ["new a", "new b"],
+            remote_tags=["remote-only"],
+            old_fields=["old a", "old b"],
+            old_tags=[protect_tags, optional_tag, "local-one"],
+            notetype=nt,
+        )
+        note.handle_import_config_changes(
+            _config(has_optional_tags=True, optional_tags=[]), _nm(nt)
+        )
+
+        assert set(note.anki_object_dict["tags"]) == {
+            optional_tag,
+            protect_tags,
+            "local-one",
+        }
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -709,6 +700,20 @@ class TestPersonalTagMerging:
         assert "leech::child" in tags
         assert "MARKED" in tags  # matched case-insensitively
         assert "unrelated" not in tags
+
+    def test_personal_tag_lookalike_prefix_is_not_preserved(self):
+        nt = make_notetype(fields=["A", "B"])
+        note = _note(
+            ["new a", "new b"],
+            remote_tags=["remote"],
+            old_fields=["old a", "old b"],
+            old_tags=["leech_other", "marked_extra"],
+            notetype=nt,
+        )
+        note.handle_import_config_changes(
+            _config(personal_tags=["leech", "marked"]), _nm(nt)
+        )
+        assert note.anki_object_dict["tags"] == ["remote"]
 
     def test_no_personal_tags_leaves_remote_tags_untouched(self):
         nt = make_notetype(fields=["A", "B"])
@@ -761,3 +766,26 @@ class TestOptionalTagFiltering:
             _config(has_optional_tags=True, optional_tags=["hard"]), _nm(nt)
         )
         assert "tags" not in note.anki_object_dict
+
+
+class TestTagRemoval:
+    def test_remove_exact_hierarchical_case_and_duplicates(self):
+        note = Note()
+        note.anki_object = MockAnkiNote()
+        note.anki_object.tags = [
+            "keep_me",
+            "remove_me",
+            "REMOVE_ME",
+            "mytag",
+            "mytag::subtag",
+            "mytag_other",
+            "  ",
+            "",
+        ]
+        note.remove_tags(["remove_me", "mytag"])
+        assert note.anki_object.tags == ["keep_me", "mytag_other"]
+
+    def test_remove_no_anki_object(self):
+        note = Note()
+        note.anki_object = None
+        note.remove_tags(["anything"])

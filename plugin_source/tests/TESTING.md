@@ -19,8 +19,8 @@ $env:SKIP_INIT="1"; python -m pytest tests/
 python -m pytest tests/real_anki -c tests/real_anki/pytest.ini
 ```
 
-**Current test count: 1857.** This includes `tests/test_real_anki.py` (6
-per-file subprocess runners plus a discovery guard). The 44 real-Anki scenarios
+**Current test count: 1593.** This includes `tests/test_real_anki.py` (5
+per-file subprocess runners plus a discovery guard). The 43 real-Anki scenarios
 run inside those runners when a real Anki installation is importable; otherwise
 the runners skip with a clear reason. CI verifies the collected count against
 this number; if you add or remove tests, update it in the same change.
@@ -120,27 +120,32 @@ Provides the autouse `mw_mock` fixture that runs before every test:
 │   │   ├── test_end_to_end_import.py   # Export -> JSON -> real import orchestration
 │   │   ├── test_field_preservation.py
 │   │   ├── test_merge_fuzz.py
-│   │   ├── test_note_dedup.py
-│   │   └── test_notetype_identity.py
+│   │   └── test_note_dedup.py
 │   ├── integration/            # Workflow-level tests (marked `integration`)
 │   │   ├── test_export_workflow.py
 │   │   ├── test_import_workflow.py
-│   │   ├── test_export_import_roundtrip.py
-│   │   ├── test_media_reference_update_workflow.py
-│   │   └── test_cancellation_and_failure.py
+│   │   └── test_export_import_roundtrip.py
 │   └── unit/
 │       ├── __init__.py
 │       ├── conftest.py         # Autouse mw_mock fixture (patches all modules)
 │       ├── test_api_client.py
 │       ├── test_auth_manager.py
 │       ├── test_bootstrap_strictness.py  # Meta-test: fake Anki objects reject typos
+│       ├── test_config_manager.py
+│       ├── test_consent.py
 │       ├── test_crowd_anki_adapters.py
-│       ├── test_crowd_anki_anki_misc.py
 │       ├── test_crowd_anki_representation_misc.py
+│       ├── test_crowd_anki_utils.py
 │       ├── test_deck_bulk_import.py      # Deck.save_decks_and_notes_bulk
+│       ├── test_deck_bulk_processing.py
 │       ├── test_deck_chunking.py         # CHUNK_SIZE batching boundaries
 │       ├── test_deck_import.py
-│       ├── test_export.py
+│       ├── test_deck_lifecycle.py
+│       ├── test_deck_media_and_misc.py
+│       ├── test_deck_notetype_integrity.py
+│       ├── test_deck_schema_conflicts.py
+│       ├── test_deck_structure.py
+│       ├── test_dialogs_pairing.py
 │       ├── test_export_manager.py
 │       ├── test_export_manager_deck_publishing.py  # handle_export, _on_export_deck_created
 │       ├── test_export_manager_media_upload.py     # media upload + result reporting
@@ -148,6 +153,7 @@ Provides the autouse `mw_mock` fixture that runs before every test:
 │       ├── test_hooks.py
 │       ├── test_http_contracts.py        # Calls real payload builders
 │       ├── test_identifier.py
+│       ├── test_impact.py
 │       ├── test_import_manager.py
 │       ├── test_import_manager_cache_download.py  # _subscription_from_manifest
 │       ├── test_import_manager_pull.py            # async_start_pull, import_webresult
@@ -156,8 +162,8 @@ Provides the autouse `mw_mock` fixture that runs before every test:
 │       ├── test_media_manager.py
 │       ├── test_media_optimizer.py
 │       ├── test_menu_logic.py
+│       ├── test_note_card_sync.py
 │       ├── test_note_dedup.py            # Export/import note dedupe (card-level decks)
-│       ├── test_note_import.py
 │       ├── test_note_import_config.py    # Note.handle_import_config_changes
 │       ├── test_note_model.py
 │       ├── test_note_model_save.py       # NoteModel -> collection persistence
@@ -167,8 +173,7 @@ Provides the autouse `mw_mock` fixture that runs before every test:
 │       ├── test_sentry_integration.py
 │       ├── test_startup_sync.py          # Startup auto-sync, AnkiWeb checks, pull lock
 │       ├── test_stats.py
-│       ├── test_utils.py
-│       └── test_var_defs.py
+│       └── test_utils.py
 ├── mutation/
 │   ├── README.md               # Scoped mutation testing (WSL + mutmut)
 │   ├── run_scoped.sh           # Runs a filtered mutmut pass in a sandbox copy
@@ -179,11 +184,6 @@ Provides the autouse `mw_mock` fixture that runs before every test:
 ---
 
 ## What Each Test File Covers
-
-### `test_var_defs.py` (9 tests)
-Constants and configuration: `API_BASE_URL`, `VERSION`, `DEFAULT_PROTECTED_TAGS`,
-tag/field prefixes, Sentry config. These break immediately if you rename or
-remove a constant.
 
 ### `test_utils.py` (~41 tests)
 Core utility layer — the most critical file:

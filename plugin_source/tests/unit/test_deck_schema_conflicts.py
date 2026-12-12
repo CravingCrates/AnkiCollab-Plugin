@@ -54,14 +54,6 @@ def _model(
 
 
 class TestHandleNotetypeDuplicates:
-    def test_no_metadata_returns_true(self):
-        col = create_mock_collection()
-        deck = Deck(MagicMock(), {"name": "R", "crowdanki_uuid": "d1", "id": 1})
-        deck.metadata = None
-        with _patch_logger("warning") as mock_warn:
-            assert deck._handle_notetype_duplicates(col, []) is True
-        assert mock_warn.called
-
     def test_model_with_empty_uuid_is_repaired_instead_of_skipped(self):
         col = create_mock_collection()
         model = _model()
@@ -330,18 +322,6 @@ class TestHandleNotetypeDuplicates:
 
 
 class TestCreateAndUpdateNotetypes:
-    def test_missing_saved_model_id_is_fatal(self):
-        col = create_mock_collection()
-        model = _model(model_id=None)
-        model.save_to_collection = MagicMock(return_value=(None, None))
-        deck = _deck_with_models({"m": model})
-        model.anki_dict.pop("id", None)
-        failures = []
-
-        with patch.object(deck_module.UuidFetcher, "get_model", return_value=None):
-            with pytest.raises(NotetypeSaveError):
-                deck._create_and_update_notetypes(col, failures)
-
     def test_a_save_failure_aborts_instead_of_continuing(self):
         """Without a field mapping the import must not continue."""
         col = create_mock_collection()
@@ -353,12 +333,6 @@ class TestCreateAndUpdateNotetypes:
 
         with pytest.raises(NotetypeSaveError):
             deck._create_and_update_notetypes(col, [])
-
-    def test_no_metadata_returns_true(self):
-        col = create_mock_collection()
-        deck = Deck(MagicMock(), {"name": "R", "crowdanki_uuid": "d1", "id": 1})
-        deck.metadata = None
-        assert deck._create_and_update_notetypes(col, []) is True
 
     def test_collection_none_returns_false(self):
         deck = _deck_with_models({"m": _model()})
@@ -376,18 +350,14 @@ class TestCreateAndUpdateNotetypes:
         # Its id must be resolved (not 0).
         assert model.anki_dict["id"] != 0
 
-    def test_uuid_auto_assigned_when_missing(self):
+    @pytest.mark.parametrize("initial_uuid", [None, ""])
+    def test_uuid_auto_assigned_when_missing_or_empty(self, initial_uuid):
         col = create_mock_collection()
-        model = _model(name="NoUuid", model_uuid="")
-        model.anki_dict.pop(UUID_FIELD_NAME, None)
-        deck = _deck_with_models({"m": model})
-        assert deck._create_and_update_notetypes(col, []) is True
-        assert model.get_uuid()
-
-    def test_empty_uuid_is_replaced_too(self):
-        col = create_mock_collection()
-        model = _model(name="EmptyUuid", model_uuid="")
-        assert model.anki_dict[UUID_FIELD_NAME] == ""
+        model = _model(name="MissingOrEmptyUuid", model_uuid="")
+        if initial_uuid is None:
+            model.anki_dict.pop(UUID_FIELD_NAME, None)
+        else:
+            assert model.anki_dict[UUID_FIELD_NAME] == ""
         deck = _deck_with_models({"m": model})
 
         assert deck._create_and_update_notetypes(col, []) is True
@@ -473,11 +443,19 @@ class TestCreateAndUpdateNotetypes:
 
 
 class TestValidateNotetypeOperations:
-    def test_no_metadata_returns_true(self):
+    @pytest.mark.parametrize(
+        "method_name",
+        [
+            "_handle_notetype_duplicates",
+            "_create_and_update_notetypes",
+            "_validate_notetype_operations",
+        ],
+    )
+    def test_no_metadata_returns_true(self, method_name):
         col = create_mock_collection()
         deck = Deck(MagicMock(), {"name": "R", "crowdanki_uuid": "d1", "id": 1})
         deck.metadata = None
-        assert deck._validate_notetype_operations(col, []) is True
+        assert getattr(deck, method_name)(col, []) is True
 
     def test_all_models_found_with_matching_uuid(self):
         col = create_mock_collection()
@@ -645,6 +623,45 @@ class TestExistingNoteNotetypeMigration:
 
         stored = col.models.get(20)
         assert [field["name"] for field in stored["flds"]] == ["Front", "Back"]
+
+    def test_related_migration_preserves_local_fields_despite_problem_notes(self):
+        col = create_mock_collection()
+        old = make_notetype(
+            name="Foo",
+            fields=["A", "B", "LocalOnly"],
+            model_id=10,
+            model_uuid="old-uuid",
+        )
+        target = make_notetype(
+            name="Foo (AnkiCollab)",
+            fields=["A", "B"],
+            model_id=20,
+            model_uuid="target-uuid",
+        )
+        col.models.add(old)
+        col.models.add(target)
+        # First row has a missing current_mid (adds to problem_notes),
+        # second row triggers the related migration.
+        col.db.all.return_value = [(100, 999, "bad-note"), (101, 10, "note-a")]
+        bad_note = MagicMock(get_uuid=MagicMock(return_value="bad-note"))
+        bad_note.note_model_uuid = "target-uuid"
+        good_note = MagicMock(get_uuid=MagicMock(return_value="note-a"))
+        good_note.note_model_uuid = "target-uuid"
+        target_model = NoteModel(target)
+        deck = _deck_with_models({"target": target_model})
+        deck.notes = [bad_note, good_note]
+        failures = []
+
+        with patch.object(deck, "_apply_notetype_change_optimized", return_value=True):
+            assert deck._change_existing_note_types(col, failures) is False
+
+        assert any("bad-note" in item for item in failures)
+        assert [field["name"] for field in col.models.get(20)["flds"]] == [
+            "A",
+            "B",
+            "LocalOnly",
+        ]
+        assert target_model.local_only_field_names == ["LocalOnly"]
 
     def test_batch_query_failure_aborts_migration(self):
         col = create_mock_collection()

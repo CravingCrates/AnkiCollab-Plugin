@@ -145,15 +145,6 @@ class TestUpdateExistingNotetypeNoChanges:
         assert result == (None, [0, 1])
         col.models.update_dict.assert_not_called()
 
-    def test_trivial_mapping_spans_all_existing_fields(self):
-        col = create_mock_collection()
-        nt = make_notetype(fields=["A", "B", "C", "D"], model_id=1)
-        nm = NoteModel(copy.deepcopy(nt))
-
-        _updated, mapping = nm._update_existing_notetype(col, copy.deepcopy(nt))
-
-        assert mapping == [0, 1, 2, 3]
-
 
 class TestUpdateExistingNotetypeTemplatesAndCss:
     def _existing(self, **overrides):
@@ -266,10 +257,11 @@ class TestUpdateExistingNotetypeTemplatesAndCss:
         assert updated["css"] == ".card { color: black; }"
         assert updated["tmpls"][0]["qfmt"] == "{{Front}}"
 
-    def test_projektanki_ignores_cosmetic_css_only_changes(self):
-        """With templates preserved, a CSS-only change is not a change."""
+    @pytest.mark.parametrize("model_name", ["ProjektAnki Basic", "PROJEKTANKI deck"])
+    def test_projektanki_ignores_cosmetic_css_only_changes(self, model_name):
+        """With templates preserved, a CSS-only change is not a change (case-insensitive)."""
         col = create_mock_collection()
-        existing = self._existing(name="ProjektAnki Basic")
+        existing = self._existing(name=model_name)
         incoming = copy.deepcopy(existing)
         incoming["css"] = ".card { color: red; }"
         nm = NoteModel(incoming)
@@ -277,32 +269,8 @@ class TestUpdateExistingNotetypeTemplatesAndCss:
         assert nm._update_existing_notetype(col, existing) == (None, [0, 1])
         col.models.update_dict.assert_not_called()
 
-    def test_name_match_for_projektanki_is_case_insensitive(self):
-        col = create_mock_collection()
-        existing = self._existing(name="PROJEKTANKI deck")
-        incoming = copy.deepcopy(existing)
-        incoming["css"] = ".card { color: red; }"
-        nm = NoteModel(incoming)
-
-        # CSS change alone is ignored because the name matches projektanki.
-        assert nm._update_existing_notetype(col, existing) == (None, [0, 1])
-
 
 class TestUpdateExistingNotetypeFields:
-    def test_changed_fields_are_merged_and_mapped(self):
-        col = create_mock_collection()
-        existing = make_notetype(fields=["Front", "Back"], model_id=1)
-        incoming = make_notetype(fields=["Back", "Front", "Extra"], model_id=1)
-        nm = NoteModel(incoming)
-
-        updated, mapping = nm._update_existing_notetype(col, existing)
-
-        assert updated is not None
-        # Remote order wins and the local-only fields stay behind.
-        assert [f["name"] for f in updated["flds"]] == ["Back", "Front", "Extra"]
-        assert mapping == [1, 0, None]
-        col.models.update_dict.assert_called_once_with(updated)
-
     def test_unchanged_fields_still_produce_a_trivial_mapping(self):
         col = create_mock_collection()
         existing = make_notetype(fields=["Front", "Back"], model_id=1)

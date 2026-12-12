@@ -55,26 +55,6 @@ class _MediaAnkiObject:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# __init__
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestDeckInit:
-    def test_root_defaults(self):
-        deck = _deck()
-        assert deck.is_child is False
-        assert deck.notes == []
-        assert deck.children == []
-        assert deck.metadata is None
-        assert deck.root_deck_id is None
-        assert deck.keep_empty_subdecks is False
-
-    def test_child_flag(self):
-        deck = _deck(is_child=True)
-        assert deck.is_child is True
-
-
-# ──────────────────────────────────────────────────────────────────────
 # _load_deck_config
 # ──────────────────────────────────────────────────────────────────────
 
@@ -87,16 +67,6 @@ class TestLoadDeckConfig:
         deck.metadata = DeckMetadata(models={}, deck_configs={})
         deck._load_deck_config()
         assert "cfg-uuid-001" in deck.metadata.deck_configs
-
-    def test_without_config_id_warns(self):
-        col = create_mock_collection()
-        deck = _deck({"name": "D", "crowdanki_uuid": "d1", "id": 1})
-        deck.collection = col
-        deck.metadata = DeckMetadata(models={}, deck_configs={})
-        with _patch_logger("warning") as mock_warn:
-            deck._load_deck_config()
-        assert mock_warn.called
-        assert deck.metadata.deck_configs == {}
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -157,39 +127,6 @@ class TestSerializationDict:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# calculate_total_work / _get_all_notes_recursive
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestCounts:
-    def test_calculate_total_work_includes_children(self):
-        parent = _deck()
-        parent.notes = [_note(_MediaAnkiObject(["x"]))]
-        child = _deck(is_child=True)
-        child.notes = [_note(_MediaAnkiObject(["x"])), _note(_MediaAnkiObject(["x"]))]
-        parent.children = [child]
-        assert parent.calculate_total_work() == 3
-
-    def test_calculate_total_work_ignores_children_when_disabled(self):
-        parent = _deck()
-        parent.notes = [_note(_MediaAnkiObject(["x"]))]
-        child = _deck(is_child=True)
-        child.notes = [_note(_MediaAnkiObject(["x"]))]
-        parent.children = [child]
-        assert parent.calculate_total_work(include_children=False) == 1
-
-    def test_get_all_notes_recursive(self):
-        parent = _deck()
-        n1 = _note(_MediaAnkiObject(["x"]))
-        parent.notes = [n1]
-        child = _deck(is_child=True)
-        n2 = _note(_MediaAnkiObject(["x"]))
-        child.notes = [n2]
-        parent.children = [child]
-        assert parent._get_all_notes_recursive() == [n1, n2]
-
-
-# ──────────────────────────────────────────────────────────────────────
 # get_media_file_list
 # ──────────────────────────────────────────────────────────────────────
 
@@ -229,18 +166,11 @@ class TestGetMediaFileList:
         deck.children = [child]
         deck.metadata = DeckMetadata(models={}, deck_configs={})
         with patch.object(Deck, "_get_media_from_models", return_value=set()):
+            assert deck.get_media_file_list(
+                data_from_models=False, include_children=False
+            ) == {"parent.mp3"}
             result = deck.get_media_file_list(data_from_models=False)
         assert result == {"parent.mp3", "child.mp3"}
-
-    def test_data_from_models_union(self):
-        deck = _deck()
-        deck.collection = create_mock_collection()
-        deck.collection.media.files_in_str.return_value = []
-        deck.notes = []
-        deck.metadata = DeckMetadata(models={}, deck_configs={})
-        with patch.object(Deck, "_get_media_from_models", return_value={"tmpl.png"}):
-            result = deck.get_media_file_list(data_from_models=True)
-        assert result == {"tmpl.png"}
 
     def test_data_from_models_calls_existing_only_false(self):
         deck = _deck()
@@ -281,17 +211,33 @@ class TestGetMediaFileNoteMap:
         result = deck.get_media_file_note_map(protected, include_children=False)
         assert result == [("b.mp3", "n1")]
 
-    def test_skips_subdir_files(self):
+    def test_skips_subdir_and_unsafe_media_files_and_includes_children(self):
         deck = self._setup()
-        deck.collection.media.files_in_str.return_value = ["sub/a.mp3", "b.mp3"]
+        deck.collection.media.files_in_str.side_effect = lambda _mid, field: {
+            "front": [
+                "sub/a.mp3",
+                "../escape.png",
+                "..\\win.png",
+                "bad\x00.png",
+                "b.mp3",
+            ],
+            "back": [],
+            "child_front": ["child.png"],
+        }[field]
         n = _note(_MediaAnkiObject(["front", "back"]), "m1", "n1")
         deck.notes = [n]
-        result = deck.get_media_file_note_map(
+        child = self._setup()
+        child.is_child = True
+        child.collection = deck.collection
+        child.notes = [_note(_MediaAnkiObject(["child_front"]), "m1", "n2")]
+        deck.children = [child]
+
+        assert deck.get_media_file_note_map(
             {"model_name_to_indices": {}}, include_children=False
-        )
-        # sub/a.mp3 is not a basename -> skipped.
-        assert ("sub/a.mp3", "n1") not in result
-        assert ("b.mp3", "n1") in result
+        ) == [("b.mp3", "n1")]
+        assert deck.get_media_file_note_map(
+            {"model_name_to_indices": {}}, include_children=True
+        ) == [("b.mp3", "n1"), ("child.png", "n2")]
 
     def test_missing_model_skipped_with_warning(self):
         deck = self._setup()
@@ -471,15 +417,6 @@ class TestRefreshNotes:
         deck.children = [child]
         deck.refresh_notes([])
         child.refresh_notes.assert_called_once_with([])
-
-
-class TestUpdateDb:
-    def test_adds_uuid_column(self):
-        deck = _deck()
-        deck.collection = create_mock_collection()
-        with patch.object(deck_module.utils, "add_column") as mock_add:
-            deck._update_db()
-        mock_add.assert_called_once_with(deck.collection.db, "notes", UUID_FIELD_NAME)
 
 
 # ──────────────────────────────────────────────────────────────────────

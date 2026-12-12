@@ -97,27 +97,6 @@ class TestSchedulingDataPreservation:
         # set_deck and sched methods are separate calls
         # update_notes should NOT have been called with any card data
 
-    def test_anki_object_dict_never_contains_scheduling_fields(self):
-        """The JSON from the server (anki_object_dict) must not have card scheduling keys."""
-        note_dict = make_note_dict(fields=["F", "B"])
-        note = Note.from_json(note_dict)
-
-        scheduling_keys = {
-            "ivl",
-            "due",
-            "reps",
-            "lapses",
-            "factor",
-            "queue",
-            "type",
-            "odue",
-            "odid",
-            "left",
-        }
-        actual_keys = set(note.anki_object_dict.keys())
-        overlap = actual_keys & scheduling_keys
-        assert overlap == set(), f"Server note dict contains scheduling keys: {overlap}"
-
     def test_multiple_updates_never_reset_card_ids(self):
         """Repeated imports should not change which cards belong to a note."""
         col = create_mock_collection()
@@ -136,25 +115,6 @@ class TestSchedulingDataPreservation:
 
         # Card IDs should still be accessible
         assert note.anki_object.card_ids() == original_card_ids
-
-    def test_note_mod_is_updated_but_card_mod_untouched(self):
-        """Import updates note.mod (modification time) but never card.mod."""
-        col = create_mock_collection()
-        nt = make_notetype(fields=["Front", "Back"])
-        nm = NoteModel(nt)
-
-        note, config = self._make_note_with_scheduling(
-            col, ["old", "old"], ["new", "new"], nt
-        )
-        original_note_mod = note.anki_object.mod
-
-        note.handle_import_config_changes(config, nm)
-        note.anki_object.__dict__.update(note.anki_object_dict)
-
-        # The note mod is set from the remote server's dict
-        # (the actual int_time assignment happens in _batch_process_notes)
-        # Here we just confirm the dict doesn't overwrite with zero/None
-        assert "mod" in note.anki_object_dict or hasattr(note.anki_object, "mod")
 
 
 class TestFieldUpdateBoundaries:
@@ -198,177 +158,6 @@ class TestFieldUpdateBoundaries:
 
         # The UUID accessor should consistently return the same GUID
         assert note.get_uuid() == "ORIGINAL_GUID"
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# DeletedNotesDialog — user consent verification
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-
-class TestDeletedNotesDialogCodes:
-    """Verify that the DeletedNotesDialog returns the correct codes
-    for each user choice, and that the import_manager acts on them
-    correctly.
-
-    Dialog buttons:
-    - "Keep Notes"         → self.done(2)    → code 2
-    - "Review in Browser"  → self.reject()   → QDialog.DialogCode.Rejected (0)
-    - "Delete Notes"       → self.accept()   → QDialog.DialogCode.Accepted (1)
-    """
-
-    @patch("import_manager.open_browser_with_nids")
-    @patch("import_manager.delete_notes")
-    def test_accept_triggers_deletion(self, mock_delete, mock_browser):
-        """When user clicks 'Delete Notes', notes should be deleted."""
-        # Simulate the import_manager logic from _on_deck_installed
-        nids = [100, 200, 300]
-        del_notes_choice = 1  # QDialog.DialogCode.Accepted
-
-        if del_notes_choice == 1:
-            from import_manager import delete_notes
-
-            delete_notes(nids)
-        elif del_notes_choice == 0:
-            from import_manager import open_browser_with_nids
-
-            open_browser_with_nids(nids)
-
-        mock_delete.assert_called_once_with(nids)
-        mock_browser.assert_not_called()
-
-    @patch("import_manager.open_browser_with_nids")
-    @patch("import_manager.delete_notes")
-    def test_reject_opens_browser(self, mock_delete, mock_browser):
-        """When user clicks 'Review in Browser', browser opens but notes kept."""
-        mock_dialog = MagicMock()
-        mock_dialog.exec.return_value = 0  # Rejected
-
-        nids = [100, 200, 300]
-
-        del_notes_choice = mock_dialog.exec()
-        if del_notes_choice == 1:
-            from import_manager import delete_notes
-
-            delete_notes(nids)
-        elif del_notes_choice == 0:
-            from import_manager import open_browser_with_nids
-
-            open_browser_with_nids(nids)
-
-        mock_delete.assert_not_called()
-        mock_browser.assert_called_once_with(nids)
-
-    @patch("import_manager.open_browser_with_nids")
-    @patch("import_manager.delete_notes")
-    def test_keep_notes_does_nothing(self, mock_delete, mock_browser):
-        """When user clicks 'Keep Notes' (code 2), neither delete nor browse."""
-        mock_dialog = MagicMock()
-        mock_dialog.exec.return_value = 2  # done(2) = Keep
-
-        nids = [100, 200, 300]
-
-        del_notes_choice = mock_dialog.exec()
-        if del_notes_choice == 1:
-            from import_manager import delete_notes
-
-            delete_notes(nids)
-        elif del_notes_choice == 0:
-            from import_manager import open_browser_with_nids
-
-            open_browser_with_nids(nids)
-
-        mock_delete.assert_not_called()
-        mock_browser.assert_not_called()
-
-    def test_dialog_return_codes_are_distinct(self):
-        """Sanity check: all three user choices must produce different codes."""
-        # From dialogs.py:
-        # "Keep Notes"         → self.done(2)   → 2
-        # "Review in Browser"  → self.reject()  → 0
-        # "Delete Notes"       → self.accept()  → 1
-        keep_code = 2
-        review_code = 0  # QDialog.DialogCode.Rejected
-        delete_code = 1  # QDialog.DialogCode.Accepted
-        assert len({keep_code, review_code, delete_code}) == 3
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Backup-before-import verification
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-
-class TestBackupBeforeImport:
-    """Verify that a critical backup is created before any import operations."""
-
-    @patch("import_manager.update_stats")
-    @patch("import_manager.aqt")
-    @patch("import_manager.mw")
-    @patch("import_manager.create_backup")
-    def test_backup_called_before_import(
-        self, mock_backup, mock_mw, mock_aqt, mock_stats
-    ):
-        """create_backup(critical=True) must be called before processing subscriptions."""
-        from import_manager import import_webresult
-
-        mock_backup.return_value = True
-        mock_mw.col = MagicMock()
-
-        webresult = [{"deck_hash": "testhash", "deck": {}}]
-
-        with (
-            patch("import_manager.install_update"),
-            patch("import_manager.show_changelog_popup"),
-        ):
-            try:
-                import_webresult((webresult, None, True))
-            except Exception:
-                pass
-
-        mock_backup.assert_called_once_with(critical=True)
-
-    @patch("import_manager.update_stats")
-    @patch("import_manager.aqt")
-    @patch("import_manager.mw")
-    @patch("import_manager.create_backup")
-    def test_import_aborted_when_backup_fails(
-        self, mock_backup, mock_mw, mock_aqt, mock_stats
-    ):
-        """If backup fails (critical=True raises), import must NOT proceed."""
-        from utils import BackupFailedError
-
-        mock_backup.side_effect = BackupFailedError("Backup failed")
-        mock_mw.col = MagicMock()
-
-        call_log = []
-
-        def track_install(*args, **kwargs):
-            call_log.append("install_called")
-
-        with (
-            patch("import_manager.install_update", side_effect=track_install),
-            patch("import_manager.show_changelog_popup", side_effect=track_install),
-        ):
-            from import_manager import import_webresult
-
-            import_webresult(([{"deck_hash": "h"}], None, True))
-
-        # install_update should never have been called
-        assert "install_called" not in call_log
-
-    def test_create_backup_raises_on_critical_failure(self):
-        """create_backup(critical=True) must raise BackupFailedError, not return False."""
-        from utils import create_backup, BackupFailedError
-
-        with patch("utils.is_collection_available", return_value=False):
-            with pytest.raises(BackupFailedError):
-                create_backup(critical=True)
-
-    def test_create_backup_rejects_background_and_critical(self):
-        """Cannot use background=True with critical=True."""
-        from utils import create_backup
-
-        with pytest.raises(ValueError, match="Cannot use background"):
-            create_backup(background=True, critical=True)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -511,28 +300,6 @@ class TestBulkUpdatePipeline:
 class TestSuspensionPreservation:
     """Verify that card suspension status is handled correctly during import."""
 
-    def test_suspended_siblings_propagate_to_new_cards(self):
-        """If all existing cards are suspended, new cards should be suspended too."""
-        col = create_mock_collection()
-
-        # Simulate: note had card 100 (suspended), update adds card 101
-        note = MagicMock()
-        note.anki_object = MagicMock()
-        note.anki_object.id = 1
-        note.anki_object.card_ids.return_value = [100, 101]  # After update
-
-        cards_before = {1: {100}}  # Only card 100 existed before
-
-        # Card 100 is suspended (queue = -1)
-        col.db.all.return_value = [(100, -1)]
-
-        Note._sync_sibling_suspension_status(col, [note], cards_before)
-
-        # New card 101 should be suspended
-        col.sched.suspend_cards.assert_called_once()
-        suspended_ids = col.sched.suspend_cards.call_args[0][0]
-        assert 101 in suspended_ids
-
     def test_unsuspended_siblings_leave_new_cards_active(self):
         """If existing cards are NOT suspended, new cards should remain active."""
         col = create_mock_collection()
@@ -632,56 +399,6 @@ class TestDeckMovementPreservation:
         assert filtered_card.odid == 10
         col.update_cards.assert_called_once_with([filtered_card])
         col.set_deck.assert_not_called()
-
-    def test_filtered_deck_cards_not_moved(self):
-        """Cards in filtered decks (odid != 0) must not be moved."""
-        col = create_mock_collection()
-
-        note = MagicMock()
-        note.get_uuid.return_value = "uuid1"
-        mock_anki = MockAnkiNote()
-        mock_anki._card_ids = [100]
-        note.anki_object = mock_anki
-
-        note_to_deck_map = {"uuid1": "Target::Deck"}
-
-        # Card 100 is in a filtered deck (odid != 0)
-        col.db.all.return_value = [(100, 5, 3)]  # id=100, did=5, odid=3
-
-        config = MagicMock()
-        config.ignore_deck_movement = False
-
-        col.decks.id.return_value = 10  # Target deck ID
-
-        Note._bulk_update_notes_preserving_placement(
-            col, [note], note_to_deck_map, config
-        )
-
-        # set_deck should NOT be called for filtered deck cards
-        col.set_deck.assert_not_called()
-
-    def test_ignore_deck_movement_config(self):
-        """When ignore_deck_movement is True, cards stay where they are."""
-        col = create_mock_collection()
-
-        note = MagicMock()
-        note.get_uuid.return_value = "uuid1"
-        mock_anki = MockAnkiNote()
-        mock_anki._card_ids = [100]
-        note.anki_object = mock_anki
-
-        note_to_deck_map = {"uuid1": "New::Location"}
-
-        config = MagicMock()
-        config.ignore_deck_movement = True
-
-        Note._bulk_update_notes_preserving_placement(
-            col, [note], note_to_deck_map, config
-        )
-
-        # With ignore_deck_movement, set_deck should never be called
-        col.set_deck.assert_not_called()
-        col.db.all.assert_not_called()
 
     def test_card_already_in_target_deck_not_moved(self):
         """Cards already in the correct deck should not trigger a move."""

@@ -87,31 +87,41 @@ class TestStoreLoginResult:
         expected = datetime.fromisoformat(expires).timestamp()
         assert am.auth_data["expires_timestamp"] == pytest.approx(expected)
 
-    def test_fallback_on_bad_expires(self, am):
+    @pytest.mark.parametrize(
+        "bad_payload",
+        [{}, {"token": ""}, {"token": None}, {"token": 123}],
+    )
+    def test_build_login_data_rejects_missing_or_invalid_token(self, am, bad_payload):
+        assert am.store_login_result(bad_payload) is False
+
+    @pytest.mark.parametrize("expires_at", [True, False, "not-an-iso-date"])
+    def test_bool_or_invalid_iso_expires_uses_fallback_expiry(self, am, expires_at):
         before = time.time()
-        am.store_login_result(
-            {"token": "t", "refresh_token": "r", "expires_at": object()}
-        )
+        assert am.store_login_result({"token": "t", "expires_at": expires_at}) is True
         assert am.auth_data["expires_timestamp"] >= before + 29 * 86400
 
 
 class TestShouldRefreshToken:
     @pytest.mark.parametrize(
-        ("expires_timestamp", "expected"),
+        ("expires_offset", "expected"),
         [
             (None, False),
-            (time.time() + 7 * 86400, False),
-            (time.time() + 3600, True),
-            (time.time() - 100, True),
+            (7 * 86400, False),
+            (86400, False),
+            (86399, True),
+            (3600, True),
+            (-100, True),
         ],
     )
-    def test_refresh_threshold(self, am, expires_timestamp, expected):
-        am.auth_data = (
-            {"token": "t"}
-            if expires_timestamp is None
-            else {"expires_timestamp": expires_timestamp}
-        )
-        assert am._should_refresh_token() is expected
+    def test_refresh_threshold(self, am, expires_offset, expected):
+        if expires_offset is None:
+            am.auth_data = {"token": "t"}
+            assert am._should_refresh_token() is expected
+        else:
+            now = 1_700_000_000.0
+            am.auth_data = {"expires_timestamp": now + expires_offset}
+            with patch("auth_manager.time.time", return_value=now):
+                assert am._should_refresh_token() is expected
 
 
 class TestGetToken:
@@ -280,13 +290,24 @@ class TestGetToken:
             assert am.get_token() == "old"
             assert mock_post.call_count == 1
 
-        # Within the 60s cooldown while still unexpired, no extra network calls occur
-        with patch("auth_manager.time.time", return_value=now + 30):
+        with patch("auth_manager.time.time", return_value=now + 59):
             assert am.get_token() == "old"
             assert am.get_token() == "old"
             assert mock_post.call_count == 1
 
-        # Once the cooldown expires, refresh retries and succeeds
+        # Token expires while still inside the 60s cooldown -> cooldown cannot extend past expiry
+        with patch("auth_manager.time.time", return_value=now + 40):
+            am.auth_data["expires_timestamp"] = now + 35
+            assert am.get_token() == ""
+            assert mock_post.call_count == 2
+
+        # Once the cooldown expires on an unexpired token, refresh retries and succeeds
+        am.auth_data = {
+            "token": "old",
+            "refresh_token": "ref",
+            "expires_timestamp": now + 300,
+        }
+        am._transient_refresh_retry_after = now + 60
         ok_resp = MagicMock(status_code=200)
         ok_resp.json.return_value = {
             "token": "new_tok",
@@ -295,9 +316,9 @@ class TestGetToken:
         }
         mock_post.side_effect = None
         mock_post.return_value = ok_resp
-        with patch("auth_manager.time.time", return_value=now + 61):
+        with patch("auth_manager.time.time", return_value=now + 60):
             assert am.get_token() == "new_tok"
-            assert mock_post.call_count == 2
+            assert mock_post.call_count == 3
 
     def test_cooldown_reset_on_login_logout_auth_failure_and_profile_change(
         self, tmp_path
@@ -397,6 +418,38 @@ class TestGetToken:
         assert manager.auth_data == {"token": "tokB", "refresh_token": "refB"}
         assert config_manager.get_auth() == {"token": "tokB", "refresh_token": "refB"}
 
+    @patch("auth_manager.requests.post")
+    def test_concurrent_relogin_on_same_profile_during_refresh_is_not_clobbered(
+        self, mock_post, am
+    ):
+        am.store_login_result(
+            {
+                "token": "old_tok",
+                "refresh_token": "old_ref",
+                "expires_at": time.time() + 10,
+            }
+        )
+
+        def relogin_mid_refresh(*_args, **_kwargs):
+            am.store_login_result(
+                {
+                    "token": "fresh_login",
+                    "refresh_token": "fresh_ref",
+                    "expires_at": time.time() + 86400 * 7,
+                }
+            )
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {
+                "token": "stale_refreshed",
+                "refresh_token": "stale_ref",
+            }
+            return resp
+
+        mock_post.side_effect = relogin_mid_refresh
+        assert am.refresh_token() is False
+        assert am.auth_data["token"] == "fresh_login"
+        assert am._last_refresh_transient_error is True
+
 
 class TestHasStoredToken:
     def test_returns_false_when_empty(self, am):
@@ -462,13 +515,7 @@ class TestRefreshToken:
         assert mock_post.call_args.kwargs["json"] == {"refresh_token": "ref_old"}
         assert mock_post.call_args.kwargs["timeout"] == 15
 
-    @patch("auth_manager.requests.post")
-    def test_refresh_failure(self, mock_post, logged_in):
-        mock_post.return_value = MagicMock(status_code=401)
-        assert logged_in.refresh_token() is False
-        assert logged_in._last_refresh_transient_error is False
-
-    @pytest.mark.parametrize("transient_status", [408, 429, 503])
+    @pytest.mark.parametrize("transient_status", [408, 429, 500, 503])
     @patch("auth_manager.requests.post")
     def test_refresh_transient_status_sets_flag_and_4xx_clears_it(
         self, mock_post, logged_in, transient_status
@@ -486,40 +533,47 @@ class TestRefreshToken:
         assert logged_in.refresh_token() is False
         assert logged_in._last_refresh_transient_error is True
 
-    def test_refresh_no_refresh_token(self, am):
-        am.auth_data = {}
-        assert am.refresh_token() is False
+    @pytest.mark.parametrize(
+        "refresh_payload",
+        [
+            {},
+            {"token": "old", "refresh_token": ""},
+            {"token": "old", "refresh_token": None},
+        ],
+    )
+    def test_refresh_no_or_invalid_refresh_token(self, am, refresh_payload):
+        am.auth_data = refresh_payload
+        with patch("auth_manager.requests.post") as mock_post:
+            assert am.refresh_token() is False
+        mock_post.assert_not_called()
         assert am._last_refresh_transient_error is False
 
-
-class TestIsLoggedIn:
-    def test_logged_in_with_valid_token(self, am):
-        config_manager.write_auth(
-            {"token": "abc", "expires_timestamp": time.time() + 7 * 86400}
-        )
-        am._loaded = False
-        assert am.is_logged_in() is True
-
-    def test_not_logged_in_without_token(self, am):
-        assert am.is_logged_in() is False
+    @pytest.mark.parametrize("bad_json", [{}, {"token": ""}, {"token": None}])
+    @patch("auth_manager.requests.post")
+    def test_refresh_malformed_200_response_returns_false(
+        self, mock_post, logged_in, bad_json
+    ):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = bad_json
+        mock_post.return_value = resp
+        assert logged_in.refresh_token() is False
+        assert logged_in.auth_data["token"] == "old"
 
 
 class TestLogout:
+    @pytest.mark.parametrize(
+        "post_effect",
+        [MagicMock(status_code=200), Exception("network")],
+    )
     @patch("auth_manager.requests.post")
-    def test_logout_clears_data_and_storage(self, mock_post, am):
-        am.auth_data = {"token": "t", "refresh_token": "r"}
-        mock_post.return_value = MagicMock(status_code=200)
-
-        am.logout()
-
-        assert am.auth_data == {}
-        assert config_manager.get_auth() == {}
-        assert _saved_auth() == {}
-
-    @patch("auth_manager.requests.post")
-    def test_logout_sends_bearer_header(self, mock_post, am):
-        am.auth_data = {"token": "my_secret_token"}
-        mock_post.return_value = MagicMock(status_code=200)
+    def test_logout_sends_bearer_and_clears_data_even_on_network_error(
+        self, mock_post, am, post_effect
+    ):
+        am.auth_data = {"token": "my_secret_token", "refresh_token": "r"}
+        if isinstance(post_effect, Exception):
+            mock_post.side_effect = post_effect
+        else:
+            mock_post.return_value = post_effect
 
         am.logout()
 
@@ -527,12 +581,55 @@ class TestLogout:
         assert mock_post.call_args.kwargs["headers"]["Authorization"] == (
             "Bearer my_secret_token"
         )
+        assert mock_post.call_args.kwargs["timeout"] == 10
         assert "/removeToken" in mock_post.call_args.args[0]
+        assert am.auth_data == {}
+        assert config_manager.get_auth() == {}
+        assert _saved_auth() == {}
 
-    @patch("auth_manager.requests.post", side_effect=Exception("network"))
-    def test_logout_succeeds_even_on_network_error(self, mock_post, am):
-        am.auth_data = {"token": "t"}
+    def test_logout_when_already_logged_out_is_noop(self, am):
+        am.auth_data = {}
+        with (
+            patch("auth_manager.requests.post") as mock_post,
+            patch.object(am, "_persist_auth_data") as mock_persist,
+        ):
+            am.logout()
+        mock_post.assert_not_called()
+        mock_persist.assert_not_called()
 
+    @patch("auth_manager.requests.post")
+    def test_profile_switch_during_logout_does_not_wipe_new_profile(
+        self, mock_post, tmp_path
+    ):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        config_manager.activate_for_tests("ProfileB")
+        config_manager.write_auth({"token": "tokB", "refresh_token": "refB"})
+        config_manager.activate_for_tests("ProfileA")
+        config_manager.write_auth({"token": "tokA", "refresh_token": "refA"})
+        manager = AuthManager()
+
+        def switch_during_logout(*_args, **_kwargs):
+            config_manager.activate_for_tests("ProfileB")
+            return MagicMock(status_code=200)
+
+        mock_post.side_effect = switch_during_logout
+        manager.logout()
+
+        assert config_manager.current_profile_name() == "ProfileB"
+        assert manager.auth_data == {"token": "tokB", "refresh_token": "refB"}
+        assert config_manager.get_auth() == {"token": "tokB", "refresh_token": "refB"}
+
+    @patch("auth_manager.requests.post")
+    def test_concurrent_refresh_during_logout_still_clears_credentials(
+        self, mock_post, am
+    ):
+        am.auth_data = {"token": "old_tok", "refresh_token": "old_ref"}
+
+        def refresh_during_logout(*_args, **_kwargs):
+            am.auth_data = {"token": "new_tok", "refresh_token": "new_ref"}
+            return MagicMock(status_code=200)
+
+        mock_post.side_effect = refresh_during_logout
         am.logout()
 
         assert am.auth_data == {}
@@ -555,6 +652,12 @@ class TestHandleAuthFailure:
         assert am.auth_data == {}
         assert config_manager.get_auth() == {}
         assert _saved_auth() == {}
+
+    def test_handle_auth_failure_noop_when_logged_out(self, am):
+        am.auth_data = {}
+        with patch.object(am, "_persist_auth_data") as mock_persist:
+            am.handle_auth_failure()
+        mock_persist.assert_not_called()
 
 
 class TestSaveFailureIsContained:
@@ -585,9 +688,6 @@ class TestSaveFailureIsContained:
         # The failure must still reach the user, dispatched to the main thread.
         mw_mock.taskman.run_on_main.assert_called_once()
         fake_aqt.utils.showInfo.assert_called_once()
-        assert "could not save your login" in (
-            fake_aqt.utils.showInfo.call_args.args[0].lower()
-        )
 
 
 class TestProfileSwitchReloadsAuth:

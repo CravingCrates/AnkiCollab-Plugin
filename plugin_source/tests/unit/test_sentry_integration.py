@@ -7,6 +7,7 @@ network call and must not invoke ``sentry_sdk.init()`` at all.
 """
 
 import logging
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -242,3 +243,177 @@ class TestMediaCaptureHelpers:
         mock_push_scope.assert_not_called()
         mock_scope.set_level.assert_called_once_with("warning")
         mock_cap.assert_called_once_with("hello", level="warning")
+
+
+class TestSentryScrubbingAndFiltering:
+    def test_scrub_redacts_bearer_url_creds_home_paths_and_sensitive_keys(self):
+        payload = {
+            "authorization": "secret-tok",
+            "msg": (
+                "Authorization: Bearer abc.def.ghi "
+                "https://user:pass@example.com/p "
+                "C:\\Users\\Alice\\AppData\\Local "
+                "/home/bob/notes "
+                "/Users/carol/Library"
+            ),
+            "nested": ("Bearer topsecret", "safe"),
+        }
+        scrubbed = sentry_integration._scrub(payload)
+        assert scrubbed["authorization"] == "[redacted]"
+        assert "abc.def.ghi" not in scrubbed["msg"]
+        assert "Bearer [redacted]" in scrubbed["msg"]
+        assert "user:pass" not in scrubbed["msg"]
+        assert "[redacted]@example.com" in scrubbed["msg"]
+        assert "Alice" not in scrubbed["msg"]
+        assert "bob" not in scrubbed["msg"]
+        assert "carol" not in scrubbed["msg"]
+        assert "[user]" in scrubbed["msg"]
+        assert scrubbed["nested"][0] == "Bearer [redacted]"
+        assert scrubbed["nested"][1] == "safe"
+
+    def test_sanitize_media_value_hashes_paths_and_strips_url_details(self):
+        fn_res = sentry_integration._sanitize_media_value("filename", "secret.png")
+        assert (
+            isinstance(fn_res, str)
+            and fn_res.startswith("hash:")
+            and "secret" not in fn_res
+        )
+        list_res = sentry_integration._sanitize_media_value("filenames", ["a.png", 123])
+        assert list_res[0].startswith("hash:") and list_res[1] == "[filtered]"
+        hash_res = sentry_integration._sanitize_media_value("deck_hash", "abc123")
+        assert hash_res.startswith("hash:") and "abc123" not in hash_res
+        url_res = sentry_integration._sanitize_media_value(
+            "download_url", "https://cdn.example.com:8443/private/img.png?sig=secret"
+        )
+        assert url_res["scheme"] == "https"
+        assert url_res["host"] == "cdn.example.com"
+        assert url_res["port"] == 8443
+        assert url_res["path_hash"].startswith("hash:")
+        assert "sig" not in str(url_res)
+
+    def test_event_has_our_frame_enforces_root_boundary_against_sibling_prefix(self):
+        addon_root = os.path.normpath("/addons/ankicollab")
+        sibling_event = {
+            "exception": {
+                "values": [
+                    {
+                        "stacktrace": {
+                            "frames": [
+                                {
+                                    "abs_path": os.path.normpath(
+                                        "/addons/ankicollab_other/mod.py"
+                                    ),
+                                    "module": "other",
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        }
+        our_event = {
+            "threads": {
+                "values": [
+                    {
+                        "stacktrace": {
+                            "frames": [
+                                {
+                                    "abs_path": os.path.normpath(
+                                        "/addons/ankicollab/hooks.py"
+                                    ),
+                                    "module": "hooks",
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        }
+        assert (
+            sentry_integration._event_has_our_frame(sibling_event, addon_root) is False
+        )
+        assert sentry_integration._event_has_our_frame(our_event, addon_root) is True
+
+    def test_before_send_drops_foreign_events_and_strips_pii(self):
+        addon_root = os.path.normpath("/addons/ankicollab")
+        before_send = sentry_integration._before_send_factory(addon_root)
+
+        foreign = {
+            "exception": {
+                "values": [{"stacktrace": {"frames": [{"abs_path": "/other/a.py"}]}}]
+            }
+        }
+        assert before_send(foreign, {}) is None
+
+        ours = {
+            "exception": {
+                "values": [
+                    {
+                        "stacktrace": {
+                            "frames": [
+                                {
+                                    "abs_path": os.path.normpath(
+                                        "/addons/ankicollab/menu.py"
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            "modules": {"a": "1"},
+            "user": {"id": "1"},
+            "request": {"url": "x"},
+            "server_name": "my-laptop",
+            "contexts": {
+                "device": {"name": "pc"},
+                "os": {
+                    "ip_address": "1.2.3.4",
+                    "REMOTE_ADDR": "1.2.3.4",
+                    "name": "Win",
+                },
+            },
+            "message": "Bearer secret_tok",
+        }
+        cleaned = before_send(ours, {})
+        assert cleaned is not None
+        assert "modules" not in cleaned
+        assert "user" not in cleaned
+        assert "request" not in cleaned
+        assert "server_name" not in cleaned
+        assert "device" not in cleaned["contexts"]
+        assert "ip_address" not in cleaned["contexts"]["os"]
+        assert "REMOTE_ADDR" not in cleaned["contexts"]["os"]
+        assert cleaned["contexts"]["os"]["name"] == "Win"
+        assert cleaned["message"] == "Bearer [redacted]"
+
+    def test_before_breadcrumb_filters_origin_and_scrubs_message_and_data(self):
+        addon_root = os.path.normpath("/addons/ankicollab")
+        before_crumb = sentry_integration._before_breadcrumb_factory(addon_root)
+
+        assert before_crumb({"category": "http", "message": "x"}, {}) is None
+
+        foreign_rec = logging.LogRecord(
+            "x", logging.INFO, "/other_addon/x.py", 1, "m", (), None
+        )
+        assert before_crumb({"message": "m"}, {"log_record": foreign_rec}) is None
+
+        our_rec = logging.LogRecord(
+            "x",
+            logging.INFO,
+            os.path.normpath("/addons/ankicollab/import_manager.py"),
+            10,
+            "m",
+            (),
+            None,
+        )
+        crumb = {
+            "message": "Authorization: Bearer mytok C:\\Users\\Alice\\file",
+            "data": {"token": "abc", "url": "https://u:p@host/x"},
+        }
+        res = before_crumb(crumb, {"log_record": our_rec})
+        assert res is not None
+        assert "mytok" not in res["message"]
+        assert "Alice" not in res["message"]
+        assert res["data"]["token"] == "[redacted]"
+        assert "u:p" not in res["data"]["url"]

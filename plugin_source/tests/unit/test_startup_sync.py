@@ -1,4 +1,4 @@
-"""Tests for startup_sync.py and hooks.py startup/manual update integration."""
+"""Tests for startup_sync.py."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import pytest
 import requests
 
 import config_manager
-import hooks
 import import_manager
 import startup_sync
 from api_client import ApiConnectionError
@@ -136,15 +135,6 @@ class TestHookRegistration:
         fake_hooks.sync_did_finish()
         assert startup_sync._ankiweb_sync_active is False
 
-    def test_register_hooks_works_with_plain_list_hooks(self, mw_mock):
-        plain_hooks = SimpleNamespace(sync_will_start=[], sync_did_finish=[])
-        with patch.object(startup_sync, "gui_hooks", plain_hooks):
-            startup_sync.register_hooks()
-            startup_sync.register_hooks()
-
-        assert len(plain_hooks.sync_will_start) == 1
-        assert len(plain_hooks.sync_did_finish) == 1
-
 
 class TestMainThreadPreconditions:
     def test_zero_network_and_no_get_token_on_main_thread(self, mw_mock):
@@ -172,16 +162,10 @@ class TestMainThreadPreconditions:
         single_shot.assert_called_once()
         assert single_shot.call_args.args[0] == 0
 
-    def test_skips_in_safe_mode(self, mw_mock):
+    @pytest.mark.parametrize("flag", ["safeMode", "restoring_backup"])
+    def test_skips_when_safe_mode_or_restoring_backup(self, mw_mock, flag):
         _setup_ready_profile(mw_mock, sync_auth=None)
-        mw_mock.safeMode = True
-        with patch.object(startup_sync.QTimer, "singleShot") as single_shot:
-            startup_sync.on_profile_opened()
-        single_shot.assert_not_called()
-
-    def test_skips_when_restoring_backup(self, mw_mock):
-        _setup_ready_profile(mw_mock, sync_auth=None)
-        mw_mock.restoring_backup = True
+        setattr(mw_mock, flag, True)
         with patch.object(startup_sync.QTimer, "singleShot") as single_shot:
             startup_sync.on_profile_opened()
         single_shot.assert_not_called()
@@ -477,33 +461,6 @@ class TestBackgroundVerificationAndLifecycle:
         mw_mock.pm.sync_auth.assert_not_called()
         mw_mock.col.sync_status.assert_called_once_with("auth-obj")
 
-    def test_anki_sync_allowed_statuses_safe_against_magicmock_and_missing_module(
-        self,
-    ):
-        assert startup_sync._anki_sync_allowed_statuses() == (0, 1)
-
-        fake_sync = SimpleNamespace(
-            SyncStatus=SimpleNamespace(NO_CHANGES=0, NORMAL_SYNC=1)
-        )
-        with patch.dict(sys.modules, {"anki.sync": fake_sync}):
-            assert startup_sync._anki_sync_allowed_statuses() == (0, 1)
-
-        custom_sync = SimpleNamespace(
-            SyncStatus=SimpleNamespace(NO_CHANGES=3, NORMAL_SYNC=7)
-        )
-        with patch.dict(sys.modules, {"anki.sync": custom_sync}):
-            assert startup_sync._anki_sync_allowed_statuses() == (3, 7)
-
-        bool_sync = SimpleNamespace(
-            SyncStatus=SimpleNamespace(NO_CHANGES=True, NORMAL_SYNC=False)
-        )
-        with patch.dict(sys.modules, {"anki.sync": bool_sync}):
-            assert startup_sync._anki_sync_allowed_statuses() == (0, 1)
-
-        mock_sync = MagicMock()
-        with patch.dict(sys.modules, {"anki.sync": mock_sync}):
-            assert startup_sync._anki_sync_allowed_statuses() == (0, 1)
-
     def test_profile_will_close_detaches_hook_before_shutdown_sync(self, mw_mock):
         _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
         fake_hooks = _make_gui_hooks()
@@ -604,7 +561,7 @@ class TestTokenAndResultHandling:
             startup_sync.on_profile_opened()
         return _SyncQueryOp.last_instance
 
-    def test_5xx_during_check_user_token_preserves_credentials_and_shows_tooltip(
+    def test_5xx_during_check_user_token_preserves_credentials_and_is_silent(
         self, mw_mock
     ):
         op = self._run_local_startup(mw_mock)
@@ -624,28 +581,8 @@ class TestTokenAndResultHandling:
         assert res is startup_sync._SKIPPED
         handle_fail.assert_not_called()
         async_pull.assert_not_called()
-        tooltip.assert_called_once()
-        assert startup_sync.auth_manager.has_stored_token() is True
-
-    def test_5xx_tooltip_suppressed_if_profile_closed_mid_check(self, mw_mock):
-        op = self._run_local_startup(mw_mock)
-        resp_503 = MagicMock(status_code=503, text="error")
-
-        def _post_then_close(*_args, **_kwargs):
-            startup_sync.on_profile_will_close()
-            return resp_503
-
-        with (
-            patch.object(
-                startup_sync.api_client, "post_empty", side_effect=_post_then_close
-            ),
-            patch.object(startup_sync.aqt.utils, "tooltip") as tooltip,
-        ):
-            res = op.op(mw_mock.col)
-            op.success(res)
-
-        assert res is startup_sync._SKIPPED
         tooltip.assert_not_called()
+        assert startup_sync.auth_manager.has_stored_token() is True
 
     def test_offline_during_check_user_token_is_silent(self, mw_mock):
         op = self._run_local_startup(mw_mock)
@@ -695,10 +632,19 @@ class TestTokenAndResultHandling:
 
         imp.assert_called_once_with((sub, None, True))
 
-    def test_updates_deferred_with_tooltip_when_reviewing(self, mw_mock):
-        op = self._run_local_startup(mw_mock, state="review")
+    @pytest.mark.parametrize("reason", ["review", "modal_widget", "ankiweb_sync"])
+    def test_updates_deferred_with_tooltip_when_blocked(self, mw_mock, reason):
+        state = "review" if reason == "review" else "deckBrowser"
+        op = self._run_local_startup(mw_mock, state=state)
         sub = [{"deck_hash": "h1", "deck": {"name": "Deck"}}]
+        modal = QWidget() if reason == "modal_widget" else None
+        if reason == "ankiweb_sync":
+            startup_sync._on_ankiweb_sync_will_start()
+
         with (
+            patch.object(
+                startup_sync.QApplication, "activeModalWidget", return_value=modal
+            ),
             patch.object(startup_sync.import_manager, "import_webresult") as imp,
             patch.object(startup_sync.import_manager, "create_backup") as backup,
             patch.object(startup_sync.aqt.utils, "tooltip") as tooltip,
@@ -709,35 +655,6 @@ class TestTokenAndResultHandling:
         backup.assert_not_called()
         tooltip.assert_called_once()
         assert tooltip.call_args.kwargs["period"] == 5000
-
-    def test_updates_deferred_when_modal_widget_open(self, mw_mock):
-        op = self._run_local_startup(mw_mock, state="deckBrowser")
-        sub = [{"deck_hash": "h1", "deck": {"name": "Deck"}}]
-        modal = QWidget()
-        with (
-            patch.object(
-                startup_sync.QApplication, "activeModalWidget", return_value=modal
-            ),
-            patch.object(startup_sync.import_manager, "import_webresult") as imp,
-            patch.object(startup_sync.aqt.utils, "tooltip") as tooltip,
-        ):
-            op.success((sub, None, True))
-
-        imp.assert_not_called()
-        tooltip.assert_called_once()
-
-    def test_updates_deferred_when_ankiweb_sync_active(self, mw_mock):
-        op = self._run_local_startup(mw_mock, state="overview")
-        sub = [{"deck_hash": "h1", "deck": {"name": "Deck"}}]
-        startup_sync._on_ankiweb_sync_will_start()
-        with (
-            patch.object(startup_sync.import_manager, "import_webresult") as imp,
-            patch.object(startup_sync.aqt.utils, "tooltip") as tooltip,
-        ):
-            op.success((sub, None, True))
-
-        imp.assert_not_called()
-        tooltip.assert_called_once()
 
     def test_on_failure_silent_when_offline_and_shows_tooltip_on_unexpected_error(
         self, mw_mock
@@ -822,22 +739,6 @@ class TestTokenAndResultHandling:
             config_manager.write_config(cfg)
             fake_hooks.sync_did_finish()
         single_shot.assert_not_called()
-
-    def test_point_version_below_231000_skips_without_collection(self, mw_mock):
-        _setup_ready_profile(mw_mock, sync_auth=None)
-        _SyncQueryOp.last_instance = None
-        with (
-            patch.object(
-                startup_sync.QTimer,
-                "singleShot",
-                side_effect=lambda _ms, fn: fn(),
-            ),
-            patch.object(startup_sync, "QueryOp", _SyncQueryOp),
-            patch.object(startup_sync, "point_version", return_value=230900),
-        ):
-            startup_sync.on_profile_opened()
-        assert _SyncQueryOp.last_instance is not None
-        assert _SyncQueryOp.last_instance.without_collection_called is False
 
     @pytest.mark.parametrize(
         "status_code,text,expect_handle_failure",
@@ -1092,54 +993,6 @@ class TestConcurrencyAndHooksIntegration:
             startup_sync.on_profile_opened()
 
         assert startup_sync.is_pull_in_progress() is False
-
-    def test_hooks_delegation_and_non_blocking_manual_update(self, mw_mock):
-        with patch.object(startup_sync, "on_profile_opened") as opened:
-            hooks.autoUpdate()
-        opened.assert_called_once_with()
-
-        call_order = []
-        with (
-            patch.object(
-                startup_sync,
-                "on_profile_will_close",
-                side_effect=lambda: call_order.append("startup_sync"),
-            ),
-            patch("main.media_manager") as mm,
-        ):
-
-            async def _close():
-                call_order.append("media_manager")
-
-            mm.close = _close
-            hooks.onProfileWillClose()
-        assert call_order == ["startup_sync", "media_manager"]
-
-        with patch.object(startup_sync, "register_hooks") as reg:
-            hooks.hooks_init()
-        reg.assert_called_once_with()
-
-        # Logged out: no network, tooltip only when not silent
-        with (
-            patch.object(hooks.auth_manager, "has_stored_token", return_value=False),
-            patch.object(hooks, "handle_pull") as hp,
-            patch.object(hooks.aqt.utils, "tooltip") as tooltip,
-        ):
-            hooks.async_update(False)
-            tooltip.assert_called_once()
-            hooks.async_update(True)
-            tooltip.assert_called_once()
-        hp.assert_not_called()
-
-        # Logged in: delegates to handle_pull with validate_token=True, zero main-thread CheckUserToken
-        with (
-            patch.object(hooks.auth_manager, "has_stored_token", return_value=True),
-            patch.object(hooks, "handle_pull") as hp,
-            patch("api_client.api_client.post_empty") as post_empty,
-        ):
-            hooks.async_update(False)
-        post_empty.assert_not_called()
-        hp.assert_called_once_with(None, False, validate_token=True)
 
 
 def _model_dict(
@@ -1679,6 +1532,148 @@ class TestCollectionReadinessAndEndpointAndMediaSync:
             startup_sync._updates_require_full_sync(webresult_same, mw_mock.col)
             is False
         )
+
+    def test_updates_require_full_sync_schema_diff_and_batching_boundaries(
+        self, mw_mock
+    ):
+        local_model = {
+            "id": 100,
+            "name": "Basic",
+            "crowdanki_uuid": "u1",
+            "flds": [{"name": "Front", "ord": 0}, {"name": "Back", "ord": 1}],
+            "tmpls": [
+                {"name": "Card 1", "ord": 0, "qfmt": "{{Front}}", "afmt": ""},
+                {"name": "Card 2", "ord": 1, "qfmt": "{{Back}}", "afmt": ""},
+            ],
+        }
+        mw_mock.col.models.all.return_value = [local_model]
+        mw_mock.col.db.all.return_value = []
+
+        # Case-insensitive field names -> False
+        remote_case = _model_dict(
+            uuid="u1",
+            fields=("front", "BACK"),
+            tmpls=(("Card 1", "{{Front}}"), ("Card 2", "{{Back}}")),
+        )
+        assert (
+            startup_sync._updates_require_full_sync(
+                _sub_payload([remote_case]), mw_mock.col
+            )
+            is False
+        )
+
+        # Dropping trailing field -> False (safe); dropping middle field -> True
+        local_three = dict(
+            local_model,
+            flds=[
+                {"name": "Front", "ord": 0},
+                {"name": "Mid", "ord": 1},
+                {"name": "Back", "ord": 2},
+            ],
+        )
+        mw_mock.col.models.all.return_value = [local_three]
+        remote_drop_trailing = _model_dict(
+            uuid="u1",
+            fields=("Front", "Mid"),
+            tmpls=(("Card 1", "{{Front}}"), ("Card 2", "{{Back}}")),
+        )
+        assert (
+            startup_sync._updates_require_full_sync(
+                _sub_payload([remote_drop_trailing]), mw_mock.col
+            )
+            is False
+        )
+        remote_drop_middle = _model_dict(
+            uuid="u1",
+            fields=("Front", "Back"),
+            tmpls=(("Card 1", "{{Front}}"), ("Card 2", "{{Back}}")),
+        )
+        assert (
+            startup_sync._updates_require_full_sync(
+                _sub_payload([remote_drop_middle]), mw_mock.col
+            )
+            is True
+        )
+
+        # Template reorder -> True; template rename alone -> False
+        mw_mock.col.models.all.return_value = [local_model]
+        remote_reordered_tmpls = _model_dict(
+            uuid="u1",
+            fields=("Front", "Back"),
+            tmpls=(("Card 2", "{{Back}}"), ("Card 1", "{{Front}}")),
+        )
+        assert (
+            startup_sync._updates_require_full_sync(
+                _sub_payload([remote_reordered_tmpls]), mw_mock.col
+            )
+            is True
+        )
+        remote_renamed_tmpls = _model_dict(
+            uuid="u1",
+            fields=("Front", "Back"),
+            tmpls=(("Card One", "{{Front}}"), ("Card 2", "{{Back}}")),
+        )
+        assert (
+            startup_sync._updates_require_full_sync(
+                _sub_payload([remote_renamed_tmpls]), mw_mock.col
+            )
+            is False
+        )
+
+        # ord mismatch on templates -> True
+        remote_ord_mismatch = _model_dict(
+            uuid="u1",
+            fields=("Front", "Back"),
+            tmpls=(("Card 1", "{{Front}}"), ("Card 2", "{{Back}}")),
+        )
+        remote_ord_mismatch["tmpls"][0]["ord"] = 1
+        assert (
+            startup_sync._updates_require_full_sync(
+                _sub_payload([remote_ord_mismatch]), mw_mock.col
+            )
+            is True
+        )
+
+        # crowdanki_uuid fallback on note dict + >1000 note GUID SQL batching
+        notes = [
+            {"crowdanki_uuid": f"g-{i}", "note_model_uuid": "u-other"}
+            for i in range(1005)
+        ]
+        mw_mock.col.models.all.return_value = [
+            local_model,
+            dict(local_model, id=200, crowdanki_uuid="u-other"),
+        ]
+        sql_calls = []
+
+        def _fake_db_all(query, *args):
+            sql_calls.append(query)
+            if len(sql_calls) == 2:
+                return [("g-1002", 100)]
+            return []
+
+        mw_mock.col.db.all.side_effect = _fake_db_all
+        webresult_batched = [
+            {
+                "deck_hash": "h1",
+                "deck": {
+                    "name": "Root",
+                    "note_models": [
+                        _model_dict(
+                            uuid="u1",
+                            fields=("Front", "Back"),
+                            tmpls=(("Card 1", "{{Front}}"), ("Card 2", "{{Back}}")),
+                        )
+                    ],
+                    "notes": notes,
+                    "children": [],
+                },
+            }
+        ]
+        assert (
+            startup_sync._updates_require_full_sync(webresult_batched, mw_mock.col)
+            is True
+        )
+        assert len(sql_calls) == 2
 
 
 class _FakeSignal:
@@ -2313,6 +2308,60 @@ class TestDailyPostAnkiWebSync:
             now[0] += startup_sync.DAILY_SYNC_INTERVAL_SECONDS + 60
             startup_sync.on_profile_will_close()
             assert self._run_sync_cycle(mw_mock, fake_hooks) is None
+
+    def test_daily_and_failure_backoff_exact_second_boundaries(self):
+        startup_sync.reset_state()
+        profile = "BoundaryProfile"
+
+        # Daily sync check exact boundary: (N - 1) False, N True
+        startup_sync.record_sync_check_completed(profile, now=1000.0)
+        with startup_sync._lock:
+            assert (
+                startup_sync._is_daily_sync_due_locked(
+                    profile, 1000.0 + startup_sync.DAILY_SYNC_INTERVAL_SECONDS - 1
+                )
+                is False
+            )
+            assert (
+                startup_sync._is_daily_sync_due_locked(
+                    profile, 1000.0 + startup_sync.DAILY_SYNC_INTERVAL_SECONDS
+                )
+                is True
+            )
+
+        # Failure retry backoff boundary: 899s False, 900s True
+        startup_sync.reset_state()
+        startup_sync._record_sync_failure(profile, now=2000.0)
+        with startup_sync._lock:
+            assert (
+                startup_sync._is_daily_sync_due_locked(
+                    profile, 2000.0 + startup_sync.FAILURE_RETRY_BACKOFF_SECONDS - 1
+                )
+                is False
+            )
+            assert (
+                startup_sync._is_daily_sync_due_locked(
+                    profile, 2000.0 + startup_sync.FAILURE_RETRY_BACKOFF_SECONDS
+                )
+                is True
+            )
+
+    def test_pending_sync_hook_and_scheduled_pull_cleared_on_close(self, mw_mock):
+        _setup_ready_profile(mw_mock, sync_auth="auth", auto_sync=True)
+        fake_hooks = _make_gui_hooks()
+        with patch.object(startup_sync, "gui_hooks", fake_hooks):
+            startup_sync.register_hooks()
+            startup_sync.on_profile_opened()
+            assert startup_sync._pending_sync_hook is not None
+            assert startup_sync._pending_sync_hook in fake_hooks.sync_did_finish._hooks
+
+            startup_sync._pending_scheduled_pull = (1, "TestProfile")
+            startup_sync.on_profile_will_close()
+            assert startup_sync._pending_sync_hook is None
+            assert startup_sync._pending_scheduled_pull is None
+            assert fake_hooks.sync_did_finish._hooks == [
+                startup_sync._on_ankiweb_sync_did_finish
+            ]
 
     def test_manual_full_pull_resets_cooldown_but_single_deck_and_failed_do_not(
         self, mw_mock

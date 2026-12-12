@@ -28,6 +28,7 @@ from import_manager import (
     MAX_DOWNLOAD_ATTEMPTS,
     CacheArchiveRefreshError,
     CacheBootstrapError,
+    _resolve_cache_bootstrap_entries,
     _subscription_from_manifest,
 )
 from utils import OperationAbortedError
@@ -379,6 +380,35 @@ class TestDownloadFailures:
             result, _s, _c = _run_manifest(mw_mock, _ok(body))
         assert result["deck"] == {"name": "Remote"}
 
+    def test_download_enforces_tls_verification(self, mw_mock):
+        body = _make_zip()
+        _result, session, _created = _run_manifest(
+            mw_mock, _ok(body), archive_url="https://example.com/a.zip"
+        )
+        assert session.get.call_args.kwargs.get("verify") is True
+
+    def test_exact_max_archive_bytes_succeeds_while_plus_one_fails(
+        self, mw_mock, monkeypatch
+    ):
+        body = _make_zip()
+        monkeypatch.setattr(import_manager, "MAX_ARCHIVE_BYTES", len(body))
+        res, _s, _c = _run_manifest(
+            mw_mock,
+            _FakeResponse(body, status_code=200, headers={}),
+        )
+        assert res["deck"] == {"name": "Remote"}
+
+        monkeypatch.setattr(import_manager, "MAX_ARCHIVE_BYTES", len(body) - 1)
+        with pytest.raises(CacheBootstrapError):
+            _run_manifest(
+                mw_mock,
+                _FakeResponse(body, status_code=200, headers={}),
+            )
+
+    def test_corrupt_zip_archive_raises_cache_bootstrap_error(self, mw_mock):
+        with pytest.raises(CacheBootstrapError):
+            _run_manifest(mw_mock, _ok(b"not-a-valid-zip-file"))
+
 
 class TestDownloadResume:
     def test_an_expired_range_is_retried_from_scratch(self, mw_mock):
@@ -434,3 +464,261 @@ class TestDownloadResume:
         )
         with pytest.raises(CacheBootstrapError):
             _run_manifest(mw_mock, [truncated] * MAX_DOWNLOAD_ATTEMPTS)
+
+    def test_cache_archive_refresh_is_not_retried(self, mw_mock):
+        session = MagicMock()
+        session.get.side_effect = [
+            requests.RequestException("transient"),
+            _FakeResponse(status_code=401),
+        ]
+        with patch.object(
+            import_manager.api_client, "session_with_retries", return_value=session
+        ):
+            with pytest.raises(CacheArchiveRefreshError):
+                _subscription_from_manifest(
+                    "h1", {"deck_data": {}, "media": {}}, "http://x/a.zip"
+                )
+        assert session.get.call_count == 2
+
+    def test_transient_failure_then_success(self, mw_mock):
+        body = _make_zip({"deck": {"name": "Recovered"}, "meta": 1})
+        session = MagicMock()
+        session.get.side_effect = [
+            requests.RequestException("transient"),
+            _ok(body),
+        ]
+        with patch.object(
+            import_manager.api_client, "session_with_retries", return_value=session
+        ):
+            sub = _subscription_from_manifest("h1", _manifest(), "http://x/a.zip")
+        assert sub["deck"]["name"] == "Recovered"
+        assert session.get.call_count == 2
+
+    def test_repeated_416_across_all_attempts_fails(self, mw_mock):
+        body = _make_zip(target_size=400)
+        partial = _FakeResponse(
+            body[:100],
+            status_code=200,
+            headers={"Content-Length": str(len(body))},
+        )
+        range_416 = _FakeResponse(b"", status_code=416, headers={})
+        responses = [partial] + [range_416] * (MAX_DOWNLOAD_ATTEMPTS + 1)
+        with pytest.raises(CacheBootstrapError):
+            _run_manifest(mw_mock, responses)
+
+    def test_206_misaligned_content_range_raises(self, mw_mock):
+        body = _make_zip(target_size=400)
+        partial = _FakeResponse(
+            body[:100],
+            status_code=200,
+            headers={"Content-Length": str(len(body))},
+        )
+        misaligned = _FakeResponse(
+            body[50:],
+            status_code=206,
+            headers={"Content-Range": f"bytes 50-{len(body) - 1}/{len(body)}"},
+        )
+        with pytest.raises(CacheBootstrapError):
+            _run_manifest(mw_mock, [partial, misaligned])
+
+    def test_ignored_range_header_limit_boundary(self, mw_mock):
+        body = _make_zip(target_size=400)
+        partial1 = _FakeResponse(
+            body[:100],
+            status_code=200,
+            headers={"Content-Length": str(len(body))},
+        )
+        partial2 = _FakeResponse(
+            body[:100],
+            status_code=200,
+            headers={"Content-Length": str(len(body))},
+        )
+        full_200 = _ok(body)
+        sub, _s, _c = _run_manifest(mw_mock, [partial1, partial2, full_200])
+        assert sub["deck"] == {"name": "Remote"}
+
+        partial3 = _FakeResponse(
+            body[:100],
+            status_code=200,
+            headers={"Content-Length": str(len(body))},
+        )
+        with pytest.raises(CacheBootstrapError):
+            _run_manifest(mw_mock, [partial1, partial2, partial3, full_200])
+
+
+class _RangeAwareSession:
+    """Fake requests.Session that honors Range headers and can break mid-body."""
+
+    def __init__(self, content: bytes, break_on=None, honor_range=None):
+        self.content = content
+        self.break_on = dict(break_on or {})
+        self.honor_range = dict(honor_range or {})
+        self.attempt = 0
+        self.range_headers = []
+
+    def get(self, url, headers=None, **kwargs):
+        self.attempt += 1
+        req_headers = dict(headers or {})
+        range_val = req_headers.get("Range")
+        self.range_headers.append(range_val)
+
+        start = 0
+        if range_val and range_val.startswith("bytes="):
+            start = int(range_val[len("bytes=") :].split("-")[0])
+
+        honors = self.honor_range.get(self.attempt, True)
+        if honors and start > 0:
+            body = self.content[start:]
+            resp = _FakeResponse(
+                body,
+                status_code=206,
+                headers={
+                    "Content-Range": f"bytes {start}-{len(self.content) - 1}/{len(self.content)}"
+                },
+            )
+        else:
+            body = self.content
+            resp = _FakeResponse(
+                body,
+                status_code=200,
+                headers={"Content-Length": str(len(self.content))},
+            )
+
+        yield_amount = self.break_on.get(self.attempt)
+        if yield_amount is not None and 0 < yield_amount < len(body):
+            inner = resp
+
+            class _Interruptible(_FakeResponse):
+                def __init__(self):
+                    super().__init__(
+                        b"", status_code=inner.status_code, headers=inner.headers
+                    )
+
+                def iter_content(self, chunk_size=1024):
+                    yielded = 0
+                    for chunk in inner.iter_content(chunk_size=chunk_size):
+                        remaining = yield_amount - yielded
+                        if len(chunk) >= remaining:
+                            if remaining > 0:
+                                yield chunk[:remaining]
+                            raise requests.ConnectionError("simulated interruption")
+                        yield chunk
+                        yielded += len(chunk)
+                    raise requests.ConnectionError("simulated interruption")
+
+            resp = _Interruptible()
+        return resp
+
+
+class TestResumeOnInterruption:
+    def test_reassembled_file_is_valid_zip(self, mw_mock):
+        deck_payload = {
+            "deck": {"name": "Integrity", "crowdanki_uuid": "abc123"},
+            "meta": {"notes": ["x" * 200, "y" * 200]},
+        }
+        archive = _make_zip(deck_payload)
+        cut1 = len(archive) // 4
+        cut2 = len(archive) // 2
+        session = _RangeAwareSession(archive, break_on={1: cut1, 2: cut2 - cut1})
+        with patch(
+            "import_manager.api_client.session_with_retries", return_value=session
+        ):
+            sub = _subscription_from_manifest("h1", _manifest(), "http://x/a.zip")
+        assert sub["deck"]["name"] == "Integrity"
+        assert session.range_headers == [None, f"bytes={cut1}-", f"bytes={cut2}-"]
+
+    def test_resume_does_not_retruncate_file(self, mw_mock):
+        archive = _make_zip({"deck": {"name": "Cumulative"}})
+        cut1, cut2 = 40, 80
+        session = _RangeAwareSession(archive, break_on={1: cut1, 2: cut2 - cut1})
+        with patch(
+            "import_manager.api_client.session_with_retries", return_value=session
+        ):
+            _subscription_from_manifest("h1", _manifest(), "http://x/a.zip")
+        assert session.range_headers[2] == f"bytes={cut2}-"
+
+    def test_server_ignoring_range_resets_downloaded(self, mw_mock):
+        archive = _make_zip({"deck": {"name": "IgnoredRange"}})
+        cut1, cut2 = 100, 50
+        session = _RangeAwareSession(
+            archive, break_on={1: cut1, 2: cut2}, honor_range={2: False}
+        )
+        with patch(
+            "import_manager.api_client.session_with_retries", return_value=session
+        ):
+            sub = _subscription_from_manifest("h1", _manifest(), "http://x/a.zip")
+        assert sub["deck"]["name"] == "IgnoredRange"
+        assert session.range_headers == [None, f"bytes={cut1}-", f"bytes={cut2}-"]
+
+    def test_gzip_deck_resumes_across_compression(self, mw_mock):
+        deck_payload = {"deck": {"name": "GZResumed"}, "meta": {"padding": "z" * 500}}
+        archive = _make_zip(deck_payload, compression="gzip")
+        session = _RangeAwareSession(archive, break_on={1: len(archive) // 2})
+        with patch(
+            "import_manager.api_client.session_with_retries", return_value=session
+        ):
+            sub = _subscription_from_manifest(
+                "h1", _manifest(compression="gzip"), "http://x/a.zip"
+            )
+        assert sub["deck"]["name"] == "GZResumed"
+        assert session.range_headers[0] is None
+        assert session.range_headers[1] is not None
+
+
+class TestResolveCacheBootstrapEntries:
+    def test_non_list_returns_as_is(self):
+        assert _resolve_cache_bootstrap_entries("not-a-list") == "not-a-list"
+
+    def test_non_bootstrap_entries_passthrough(self):
+        entries = [{"mode": "normal", "deck": {}}, "plain"]
+        assert _resolve_cache_bootstrap_entries(entries) == entries
+
+    def test_malformed_entry_raises(self):
+        with pytest.raises(CacheBootstrapError, match="Malformed cache bootstrap"):
+            _resolve_cache_bootstrap_entries(
+                [{"mode": "cache-bootstrap", "deck_hash": "h1"}]
+            )
+
+    def test_missing_deck_hash_raises(self):
+        entries = [
+            {
+                "mode": "cache-bootstrap",
+                "manifest": {"manifest_presigned_url": "http://x/m.json"},
+            }
+        ]
+        with pytest.raises(CacheBootstrapError, match="Malformed cache bootstrap"):
+            _resolve_cache_bootstrap_entries(entries)
+
+    def test_valid_entry_resolved_with_archive_url(self):
+        entry = {
+            "mode": "cache-bootstrap",
+            "deck_hash": "h1",
+            "manifest": {
+                "manifest_presigned_url": "http://x/manifest.json",
+                "archive_presigned_url": "http://x/a.zip",
+            },
+        }
+        with (
+            patch(
+                "import_manager._fetch_manifest", return_value={"deck_data": {}}
+            ) as m_fetch,
+            patch(
+                "import_manager._subscription_from_manifest",
+                return_value={"deck": {"name": "Resolved"}},
+            ) as m_sub,
+        ):
+            result = _resolve_cache_bootstrap_entries([entry])
+        assert result == [{"deck": {"name": "Resolved"}}]
+        m_fetch.assert_called_once_with("http://x/manifest.json")
+        assert m_sub.call_args[0][2] == "http://x/a.zip"
+
+    def test_bootstrap_and_refresh_errors_propagate(self):
+        entry = {
+            "mode": "cache-bootstrap",
+            "deck_hash": "h1",
+            "manifest": {"manifest_presigned_url": "http://x/manifest.json"},
+        }
+        for exc in (CacheBootstrapError("broken"), CacheArchiveRefreshError("expired")):
+            with patch("import_manager._fetch_manifest", side_effect=exc):
+                with pytest.raises(type(exc)):
+                    _resolve_cache_bootstrap_entries([entry])

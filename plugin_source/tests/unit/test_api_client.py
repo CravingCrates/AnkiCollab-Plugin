@@ -6,19 +6,7 @@ import json
 import pytest
 from unittest.mock import MagicMock, patch, call
 
-from api_client import _ApiClient, api_client
-
-
-class TestAuthHeaders:
-    def test_returns_bearer_format(self):
-        client = _ApiClient()
-        headers = client._auth_headers("my_token_123")
-        assert headers == {"Authorization": "Bearer my_token_123"}
-
-    def test_empty_token_still_formats(self):
-        client = _ApiClient()
-        headers = client._auth_headers("")
-        assert headers == {"Authorization": "Bearer "}
+from api_client import _ApiClient
 
 
 class TestPostJson:
@@ -41,31 +29,33 @@ class TestPostJson:
         assert kwargs["headers"]["Content-Type"] == "application/json"
         assert kwargs["verify"] is True
 
+    @pytest.mark.parametrize(
+        ("timeout_arg", "expected_timeout"),
+        [(None, 30), (60, 60)],
+    )
     @patch("api_client.requests.request")
     @patch.object(_ApiClient, "_get_token", return_value="tok_abc")
-    def test_default_timeout_is_30(self, mock_token, mock_request):
+    def test_timeout_defaults_and_overrides(
+        self, mock_token, mock_request, timeout_arg, expected_timeout
+    ):
         mock_request.return_value = MagicMock()
         client = _ApiClient()
-        client.post_json("/Ep", {})
+        if timeout_arg is None:
+            client.post_json("/Ep", {})
+        else:
+            client.post_json("/Ep", {}, timeout=timeout_arg)
         _, kwargs = mock_request.call_args
-        assert kwargs["timeout"] == 30
+        assert kwargs["timeout"] == expected_timeout
 
     @patch("api_client.requests.request")
-    @patch.object(_ApiClient, "_get_token", return_value="tok_abc")
-    def test_custom_timeout(self, mock_token, mock_request):
-        mock_request.return_value = MagicMock()
-        client = _ApiClient()
-        client.post_json("/Ep", {}, timeout=60)
-        _, kwargs = mock_request.call_args
-        assert kwargs["timeout"] == 60
-
-    @patch("api_client.requests.request")
-    def test_no_auth_skips_bearer_header(self, mock_request):
+    @patch.object(_ApiClient, "_get_token")
+    def test_no_auth_skips_bearer_header(self, mock_token, mock_request):
         mock_request.return_value = MagicMock()
         client = _ApiClient()
         client.post_json("/PublicEndpoint", {"x": 1}, auth=False)
         _, kwargs = mock_request.call_args
         assert "Authorization" not in kwargs["headers"]
+        mock_token.assert_not_called()
 
     @patch.object(_ApiClient, "_get_token", return_value="")
     def test_raises_when_no_token(self, mock_token):
@@ -124,7 +114,8 @@ class TestPostGzip:
 
 class TestGet:
     @patch("api_client.requests.request")
-    def test_get_no_auth(self, mock_request):
+    @patch.object(_ApiClient, "_get_token")
+    def test_get_no_auth(self, mock_token, mock_request):
         mock_request.return_value = MagicMock(status_code=200)
         client = _ApiClient()
         resp = client.get("/public/endpoint")
@@ -133,6 +124,7 @@ class TestGet:
         assert args[0] == "GET"
         assert "Authorization" not in kwargs["headers"]
         assert kwargs["verify"] is True
+        mock_token.assert_not_called()
 
     @patch("api_client.requests.request")
     @patch.object(_ApiClient, "_get_token", return_value="get_tok")
@@ -189,11 +181,44 @@ class TestSessionWithAuth:
     def test_session_has_retry_adapters(self, mock_token):
         client = _ApiClient()
         session = client.session_with_auth()
-        # Should have retry adapters mounted
-        assert "https://" in session.adapters
-        assert "http://" in session.adapters
+        for scheme in ("https://", "http://"):
+            retries = session.adapters[scheme].max_retries
+            assert retries.total == 3
+            assert retries.backoff_factor == 1
+            assert retries.status_forcelist == [502, 503, 504]
+            assert retries.raise_on_status is False
 
 
-class TestSingleton:
-    def test_api_client_is_instance(self):
-        assert isinstance(api_client, _ApiClient)
+class TestErrorAndAuthHandling:
+    @pytest.mark.parametrize(
+        ("status_code", "expect_clear"), [(401, True), (403, False), (500, False)]
+    )
+    @patch("auth_manager.auth_manager.handle_auth_failure")
+    @patch("api_client.requests.request")
+    def test_401_triggers_auth_failure_only(
+        self, mock_request, mock_handle_failure, status_code, expect_clear
+    ):
+        mock_request.return_value = MagicMock(status_code=status_code)
+        _ApiClient().get("/ep")
+        if expect_clear:
+            mock_handle_failure.assert_called_once()
+        else:
+            mock_handle_failure.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "exc_cls",
+        [
+            __import__("requests").exceptions.ConnectionError,
+            __import__("requests").exceptions.SSLError,
+            __import__("requests").exceptions.Timeout,
+        ],
+    )
+    @patch("api_client.requests.request")
+    def test_network_and_timeout_raise_api_connection_error(
+        self, mock_request, exc_cls
+    ):
+        from api_client import ApiConnectionError
+
+        mock_request.side_effect = exc_cls("boom")
+        with pytest.raises(ApiConnectionError):
+            _ApiClient().get("/ep")

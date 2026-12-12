@@ -230,6 +230,32 @@ class TestTemplateMatching:
         assert updated["tmpls"][0]["qfmt"] == "a\n" + HTML_MARKER + "MINE"
         assert updated["tmpls"][1]["qfmt"] == "c\n" + HTML_MARKER
 
+    def test_whitespace_only_tail_dropped_when_incoming_has_no_marker(self):
+        existing = _notetype(css=".card { color: black; }\n" + CSS_MARKER + "   \n\t")
+        incoming = _notetype(css=".card { color: red; }")
+
+        updated, _col = _update(existing, incoming)
+
+        assert updated["css"] == ".card { color: red; }"
+
+    def test_shifted_template_index_with_new_leading_template_keeps_match_by_name(self):
+        existing = _notetype(
+            templates=[
+                _template("Forward", qfmt="f\n" + HTML_MARKER + "FWD", ord=0),
+            ]
+        )
+        incoming = _notetype(
+            templates=[
+                _template("NewLead", qfmt="lead", ord=0),
+                _template("Forward", qfmt="f2\n" + HTML_MARKER, ord=1),
+            ]
+        )
+
+        updated, _col = _update(existing, incoming)
+
+        assert updated["tmpls"][0]["qfmt"] == "lead"
+        assert updated["tmpls"][1]["qfmt"] == "f2\n" + HTML_MARKER + "FWD"
+
 
 class TestExportStripsUserContent:
     def test_user_content_is_not_exported_but_the_marker_is(self):

@@ -87,15 +87,6 @@ class TestPullRequest:
         stored = config_manager.get_stored_config()
         assert "settings" in stored and "auth" in stored
 
-    def test_the_token_is_sent_when_signed_in(self, mw_mock):
-        # Deliberately amends an older guarantee: /pullChanges used to be anonymous, but the server
-        # now needs the caller's identity to count active subscribers and restore deleted decks.
-        config = {"hash1": {"deckId": 1}}
-        with patch("import_manager.auth_manager.is_logged_in", return_value=True):
-            _result, post, _remove = self._run(mw_mock, config)
-
-        assert post.call_args.kwargs == {"auth": True}
-
     def test_a_signed_out_pull_stays_anonymous(self, mw_mock):
         config = {"hash1": {"deckId": 1}}
         with patch("import_manager.auth_manager.is_logged_in", return_value=False):
@@ -138,6 +129,58 @@ class TestPullRequest:
 
         post.assert_not_called()
 
+    def test_remove_nonexistent_decks_prunes_dead_hashes_preserving_live_and_system(
+        self, mw_mock
+    ):
+        config_manager.write_config(
+            {
+                "settings": {"pull_on_startup": True},
+                "auth": {"token": "x"},
+                "dead1": {"deckId": 10},
+                "live1": {"deckId": 20},
+            }
+        )
+        resp = MagicMock()
+        resp.content = b'["dead1"]'
+        resp.status_code = 200
+        resp.json.return_value = ["dead1"]
+        with patch("import_manager.api_client.post_json", return_value=resp):
+            remove_nonexistent_decks(silent=True)
+
+        stored = config_manager.get_stored_config()
+        assert "dead1" not in stored
+        assert stored["live1"] == {"deckId": 20}
+        assert stored["settings"] == {"pull_on_startup": True}
+        assert stored["auth"] == {"token": "x"}
+
+    @pytest.mark.parametrize(
+        "status_code,content,json_val",
+        [
+            (200, b"Error", None),
+            (500, b"server error", None),
+            (200, b'{"not": "a list"}', {"not": "a list"}),
+        ],
+    )
+    def test_remove_nonexistent_decks_leaves_config_untouched_on_error_payloads(
+        self, mw_mock, status_code, content, json_val
+    ):
+        initial = {"hash1": {"deckId": 10}, "settings": {"x": 1}}
+        config_manager.write_config(initial)
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.content = content
+        resp.json.return_value = json_val
+        notify = MagicMock()
+        with (
+            patch("import_manager.api_client.post_json", return_value=resp),
+            patch.object(import_manager.aqt.utils, "showWarning", notify),
+        ):
+            remove_nonexistent_decks(silent=False)
+
+        assert config_manager.get_stored_config() == initial
+        if content == b"Error":
+            assert notify.called or resp.content == b"Error"
+
     def test_a_successful_pull_returns_the_decoded_entries(self, mw_mock):
         payload = {"hash1": {"deck": {"name": "X"}}}
         result, post, _remove = self._run(
@@ -152,6 +195,25 @@ class TestPullRequest:
             mw_mock, {"hash1": {"deckId": 0}}, silent=True
         )
         assert result == ({}, None, True)
+
+    def test_async_start_pull_rejects_gzip_bomb(self, mw_mock, monkeypatch):
+        monkeypatch.setattr(import_manager._safe_gzip_decompress, "__defaults__", (32,))
+        config_manager.write_config({"hash1": {"deckId": 1}})
+        bomb_content = base64.b64encode(gzip.compress(b"A" * 256))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.content = bomb_content
+        resp.text = bomb_content.decode("ascii")
+        resp.raise_for_status = MagicMock()
+        notify = MagicMock()
+
+        with (
+            patch("import_manager.remove_nonexistent_decks"),
+            patch("import_manager.api_client.post_json", return_value=resp),
+        ):
+            result = async_start_pull(None, silent=True, notify=notify)
+        assert result == (None, None, True)
+        notify.assert_called_once()
 
 
 class TestPullFailures:
@@ -744,35 +806,6 @@ class TestUpdateStatsAndHandlePull:
         mw_mock.progress.update.assert_not_called()
         mw_mock.progress.want_cancel.assert_not_called()
 
-    def test_non_silent_cache_download_skips_progress_update_when_not_busy(
-        self, mw_mock
-    ):
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as zf:
-            zf.writestr("deck.json", json.dumps({"deck": {"name": "Remote"}}).encode())
-        archive_bytes = buf.getvalue()
-
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.headers = {"Content-Length": str(len(archive_bytes))}
-        resp.iter_content.return_value = [archive_bytes]
-        resp.close = MagicMock()
-        session = MagicMock()
-        session.get.return_value = resp
-        mw_mock.progress.want_cancel.return_value = False
-        mw_mock.progress.busy.return_value = False
-
-        manifest = {"deck_data": {"path": "deck.json"}, "media": {}}
-        with patch(
-            "import_manager.api_client.session_with_retries", return_value=session
-        ):
-            sub = _subscription_from_manifest(
-                "h1", manifest, "http://x/a.zip", silent=False
-            )
-
-        assert sub["deck"]["name"] == "Remote"
-        mw_mock.progress.update.assert_not_called()
-
     def test_handle_pull_respects_concurrency_lock(self, mw_mock):
         assert startup_sync.acquire_pull_slot() is not None
         with (
@@ -995,6 +1028,26 @@ class TestUpdateStatsAndHandlePull:
             remove_nonexistent_decks(silent=True)
         write_cfg.assert_not_called()
         assert config_manager.get_stored_config() == {"hash1": {"deckId": 99}}
+
+    def test_validate_user_token_silent_suppresses_503_tooltip(self, mw_mock):
+        resp = MagicMock()
+        resp.status_code = 503
+        resp.text = "Service Unavailable"
+        with (
+            patch("import_manager.auth_manager.get_token", return_value="tok"),
+            patch("import_manager.api_client.post_empty", return_value=resp),
+            patch.object(import_manager, "_tooltip_on_main") as tip,
+        ):
+            assert validate_user_token(silent=True) is False
+        tip.assert_not_called()
+
+        with (
+            patch("import_manager.auth_manager.get_token", return_value="tok"),
+            patch("import_manager.api_client.post_empty", return_value=resp),
+            patch.object(import_manager, "_tooltip_on_main") as tip,
+        ):
+            assert validate_user_token(silent=False) is False
+        tip.assert_called_once()
 
     def test_async_start_pull_uses_custom_notify_for_server_errors(self, mw_mock):
         config_manager.write_config({"hash1": {"deckId": 0}})

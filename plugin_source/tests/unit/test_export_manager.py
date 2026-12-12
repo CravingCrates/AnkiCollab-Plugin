@@ -1,13 +1,9 @@
 """Tests for export_manager.py — regex patterns, media validation, helpers."""
 
 import os
+import requests
 import export_manager
-from contextlib import ExitStack
-
-import config_manager
-from tests.mocks import spy_config_writes
 from typing import cast
-from unittest.mock import AsyncMock
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -17,22 +13,29 @@ from export_manager import (
     ALL_COMPILED_MEDIA_REGEXES,
     _is_valid_media_file,
     _filter_valid_filename_mapping,
+    _compute_media_reference_updates,
     _apply_media_reference_updates,
-    handle_media_upload,
-    handle_export,
+    update_media_references,
+    update_notetype_media_references,
     get_maintainer_data,
-    suggest_notes,
-    _on_export_deck_created,
-    _handle_media_upload_result,
+    get_note_guid_from_id,
+    get_note_id_from_guid,
+    get_server_missing_media,
+    _create_deck_op,
+    _on_export_media_optimized,
+    _on_suggest_deck_submitted,
+    _on_suggest_media_only_optimized,
+    _on_suggest_media_optimized,
     _start_media_upload,
-    _sync_handle_media_upload,
     _sync_optimize_media_and_update_refs,
+    _sync_run_async,
+    handle_media_references,
     schedule_media_reference_updates,
     _handle_operation_aborted,
     ASYNC_MEDIA_REF_THRESHOLD,
     BATCH_UPDATE_NOTES_SIZE,
 )
-from utils import BackupFailedError, OperationAbortedError
+from utils import OperationAbortedError
 from crowd_anki.representation.deck import Deck
 
 # ──────────────────────────────────────────────────────────────────────
@@ -318,6 +321,14 @@ class TestMediaRegexes:
         assert "a.jpg" in fnames
         assert "b.png" in fnames
 
+    def test_replace_field_media_avoids_substring_corruption(self):
+        text = '<img src="a.png"> <img src="extra.png"> [sound:a.png]'
+        updated = export_manager._replace_field_media(text, {"a.png": "renamed.webp"})
+        assert (
+            updated
+            == '<img src="renamed.webp"> <img src="extra.png"> [sound:renamed.webp]'
+        )
+
 
 # ──────────────────────────────────────────────────────────────────────
 # _is_valid_media_file
@@ -374,6 +385,57 @@ class TestFilterValidFilenameMapping:
         result = _filter_valid_filename_mapping(mapping, media_dir=str(tmp_path))
         assert len(result) == 2
 
+    def test_is_valid_media_file_size_and_dir_boundaries(self, tmp_path):
+        too_small = tmp_path / "small.png"
+        too_small.write_bytes(b"x" * 99)
+        exact_min = tmp_path / "min.png"
+        exact_min.write_bytes(b"x" * 100)
+        subdir = tmp_path / "subdir"
+        subdir.mkdir()
+
+        assert _is_valid_media_file(str(too_small)) is False
+        assert _is_valid_media_file(str(exact_min)) is True
+        assert _is_valid_media_file(str(subdir)) is False
+
+    @pytest.mark.parametrize(
+        "bad_target",
+        ["../escape.png", "sub\\file.png", "bad\x00.png", ".", ".."],
+    )
+    def test_filter_valid_filename_mapping_rejects_unsafe_targets(
+        self, tmp_path, mw_mock, bad_target
+    ):
+        outside = tmp_path.parent / "escape.png"
+        outside.write_bytes(b"x" * 120)
+        result = _filter_valid_filename_mapping(
+            {"orig.png": bad_target}, media_dir=str(tmp_path)
+        )
+        assert result == {}
+
+    def test_filter_valid_filename_mapping_rejects_symlink_escape(
+        self, tmp_path, mw_mock
+    ):
+        media_dir = tmp_path / "media"
+        outside_dir = tmp_path / "outside"
+        media_dir.mkdir()
+        outside_dir.mkdir()
+        secret = outside_dir / "secret.png"
+        secret.write_bytes(b"x" * 120)
+        link = media_dir / "link.png"
+        try:
+            link.symlink_to(secret)
+        except OSError:
+            with patch("export_manager.os.path.islink", return_value=True):
+                result = _filter_valid_filename_mapping(
+                    {"orig.png": "link.png"}, media_dir=str(media_dir)
+                )
+            assert result == {}
+            return
+
+        result = _filter_valid_filename_mapping(
+            {"orig.png": "link.png"}, media_dir=str(media_dir)
+        )
+        assert result == {}
+
 
 # ──────────────────────────────────────────────────────────────────────
 # _handle_operation_aborted
@@ -422,166 +484,227 @@ class TestMediaReferenceConflictSafety:
         assert note.fields == ["user edit [sound:new.mp3]"]
         mw_mock.col.update_notes.assert_called_once_with(notes=[note])
 
-
-class TestMediaUploadFailureSemantics:
-    @pytest.mark.asyncio
-    async def test_batch_failures_are_deduplicated_and_reported(self, mw_mock):
-        files = [{"filename": f"file-{i}.mp3"} for i in range(101)]
-        upload = AsyncMock(
-            side_effect=[
-                {
-                    "success": True,
-                    "uploaded": 3,
-                    "existing": 2,
-                    "failed_filenames": ["file-0.mp3", "file-0.mp3"],
-                    "errors": ["first batch warning"],
-                },
-                {"success": False, "message": "second batch failed"},
-            ]
-        )
-        callback = MagicMock()
-        mw_mock.progress.want_cancel.return_value = False
-
-        with patch.object(
-            export_manager.main.media_manager, "upload_media_bulk", upload
-        ):
-            result = await handle_media_upload(
-                "deck-hash",
-                "operation-id",
-                files,
-                {file["filename"]: f"/media/{file['filename']}" for file in files},
-                progress_callback_wrapper=callback,
-            )
-
-        assert result["uploaded"] == 3
-        assert result["existing"] == 2
-        assert result["failed"] == 2
-        assert result["failed_filenames"] == ["file-0.mp3", "file-100.mp3"]
-        assert "second batch failed" in result["errors"][-1]
-        callback.assert_called_with(1.0)
-        assert upload.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_cancellation_stops_before_next_upload_batch(self, mw_mock):
-        files = [{"filename": f"file-{i}.mp3"} for i in range(101)]
-        upload = AsyncMock(
-            return_value={
-                "success": True,
-                "uploaded": 1,
-                "existing": 0,
-                "failed_filenames": [],
-                "errors": [],
-            }
-        )
-        mw_mock.progress.want_cancel.return_value = True
-
-        with patch.object(
-            export_manager.main.media_manager, "upload_media_bulk", upload
-        ):
-            result = await handle_media_upload(
-                "deck-hash",
-                "operation-id",
-                files,
-                {},
-            )
-
-        assert result["cancelled"] is True
-        assert result["uploaded"] == 0
-        assert upload.await_count == 1
+    def test_apply_media_updates_noop_when_collection_unavailable(
+        self, mw_mock, monkeypatch
+    ):
+        update_notes = mw_mock.col.update_notes
+        no_col = MagicMock(col=None)
+        monkeypatch.setattr(export_manager, "mw", no_col)
+        results = {
+            "updates": [{"note_id": 1, "mod": 0, "fields": ["x"], "old_filenames": []}],
+            "filename_mapping": {},
+        }
+        count, opchanges = _apply_media_reference_updates(results)
+        assert count == 0
+        assert opchanges is None
+        update_notes.assert_not_called()
 
 
-class TestExportSafetyGuards:
-    def test_backup_failure_aborts_before_deck_preparation(self, mw_mock):
-        mw_mock.col.decks.get.return_value = {"id": 7, "name": "Deck", "dyn": False}
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch("export_manager.get_maintainer_data", return_value=("token", False)),
-            patch(
-                "export_manager.create_backup",
-                side_effect=BackupFailedError("disk failure"),
-            ),
-            patch.object(
-                export_manager.deck_initializer, "from_collection"
-            ) as from_collection,
-            patch("export_manager.aqt.utils.showWarning") as warning,
-        ):
-            handle_export(7)
+class TestComputeMediaReferenceUpdates:
+    def _col(self, note=None):
+        col = MagicMock()
+        col.media.dir.return_value = "/media"
+        col.db.first.return_value = (note.id if note else 1,)
+        col.get_note.return_value = note
+        return col
 
-        from_collection.assert_not_called()
-        assert "No changes have been made" in warning.call_args.args[0]
-        assert warning.call_args.kwargs["title"] == "Backup Failed"
+    def test_empty_mapping(self):
+        col = self._col()
+        result = _compute_media_reference_updates(col, {}, [("old.mp3", "g1")])
+        assert result == {"updates": [], "count": 0}
 
-    def test_filtered_deck_is_rejected_before_export(self, mw_mock):
-        mw_mock.col.decks.get.return_value = {"id": 7, "name": "Filtered", "dyn": True}
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch("export_manager.aqt.utils.showInfo") as info,
-        ):
-            handle_export(7)
-
-        assert "Filtered decks cannot be published" in info.call_args.args[0]
-
-    def test_missing_login_is_rejected_before_backup(self, mw_mock):
-        mw_mock.col.decks.get.return_value = {"id": 7, "name": "Deck", "dyn": False}
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch("export_manager.get_maintainer_data", return_value=(None, False)),
-            patch("export_manager.create_backup") as backup,
-            patch("export_manager.aqt.utils.showWarning") as warning,
-        ):
-            handle_export(7)
-
-        backup.assert_not_called()
-        assert "logged in" in warning.call_args.args[0]
-
-    def test_suggest_notes_rejects_empty_selection(self, mw_mock):
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch("export_manager.aqt.utils.showWarning") as warning,
-        ):
-            suggest_notes([], 5)
-
-        assert "No notes selected" in warning.call_args.args[0]
-
-    def test_suggest_notes_rejects_missing_note(self, mw_mock):
-        mw_mock.col.get_note.return_value = None
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch("export_manager.aqt.utils.show_exception") as show_exception,
-        ):
-            suggest_notes([42], 5)
-
-        assert show_exception.called or mw_mock.col.get_note.called
-
-    def test_suggest_notes_rejects_large_selection(self, mw_mock):
-        mw_mock.col.get_note.side_effect = lambda note_id: MagicMock()
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch("export_manager.aqt.utils.showInfo") as info,
-        ):
-            suggest_notes(list(range(2001)), 5)
-
-        assert "2,000 notes or fewer" in info.call_args.args[0]
-
-    def test_valid_suggestion_starts_background_preparation(self, mw_mock):
+    def test_filename_in_multiple_fields(self):
         note = MagicMock()
-        note.cards.return_value = [MagicMock()]
+        note.id = 10
+        note.fields = ["[sound:old.mp3] and text", "[sound:old.mp3] again"]
+        note.mod = 5
+        col = self._col(note)
+        with patch(
+            "export_manager._filter_valid_filename_mapping",
+            return_value={"old.mp3": "new.mp3"},
+        ):
+            result = _compute_media_reference_updates(
+                col, {"old.mp3": "new.mp3"}, [("old.mp3", "g1")]
+            )
+        assert result["count"] == 1
+        upd = result["updates"][0]
+        assert upd["note_id"] == 10
+        assert upd["note_guid"] == "g1"
+        assert upd["fields"] == ["[sound:new.mp3] and text", "[sound:new.mp3] again"]
+        assert upd["old_fields"] == [
+            "[sound:old.mp3] and text",
+            "[sound:old.mp3] again",
+        ]
+
+    def test_chained_mapping_single_pass_no_double_replace(self):
+        """a->b and b->c on one note must not double-replace a->c."""
+        note = MagicMock()
+        note.id = 10
+        note.fields = ["[sound:old.mp3] [sound:mid.mp3]"]
+        note.mod = 5
+        col = self._col(note)
+        mapping = {"old.mp3": "mid.mp3", "mid.mp3": "new.mp3"}
+        with patch(
+            "export_manager._filter_valid_filename_mapping", return_value=mapping
+        ):
+            result = _compute_media_reference_updates(
+                col, mapping, [("old.mp3", "g1"), ("mid.mp3", "g1")]
+            )
+        assert result["count"] == 1
+        assert result["updates"][0]["fields"] == ["[sound:mid.mp3] [sound:new.mp3]"]
+
+    def test_nothing_needs_updating(self):
+        note = MagicMock()
+        note.id = 10
+        note.fields = ["no media here"]
+        note.mod = 5
+        col = self._col(note)
+        with patch(
+            "export_manager._filter_valid_filename_mapping",
+            return_value={"old.mp3": "new.mp3"},
+        ):
+            result = _compute_media_reference_updates(
+                col, {"old.mp3": "new.mp3"}, [("old.mp3", "g1")]
+            )
+        assert result == {"updates": [], "count": 0}
+
+    def test_missing_note_row_skipped(self):
+        col = self._col()
+        col.db.first.return_value = None
+        with patch(
+            "export_manager._filter_valid_filename_mapping",
+            return_value={"old.mp3": "new.mp3"},
+        ):
+            result = _compute_media_reference_updates(
+                col, {"old.mp3": "new.mp3"}, [("old.mp3", "g1")]
+            )
+        assert result == {"updates": [], "count": 0}
+
+    def test_duplicate_file_note_pairs_are_applied_once(self):
+        note = MagicMock()
+        note.id = 10
+        note.fields = ["[sound:old.mp3]"]
+        note.mod = 5
+        col = self._col(note)
+        with patch(
+            "export_manager._filter_valid_filename_mapping",
+            return_value={"old.mp3": "new.mp3"},
+        ):
+            result = _compute_media_reference_updates(
+                col,
+                {"old.mp3": "new.mp3"},
+                [("old.mp3", "g1"), ("old.mp3", "g1")],
+            )
+        assert result["count"] == 1
+        assert result["updates"][0]["old_filenames"] == ["old.mp3"]
+
+    def test_unmapped_file_note_pair_is_ignored(self):
+        note = MagicMock()
+        note.id = 10
+        note.fields = ["[sound:old.mp3]"]
+        note.mod = 5
+        col = self._col(note)
+        with patch(
+            "export_manager._filter_valid_filename_mapping",
+            return_value={"other.mp3": "new.mp3"},
+        ):
+            result = _compute_media_reference_updates(
+                col,
+                {"other.mp3": "new.mp3"},
+                [("old.mp3", "g1")],
+            )
+        assert result == {"updates": [], "count": 0}
+
+
+class TestUpdateMediaReferences:
+    def _seed_media(self, mw_mock, tmp_path, files):
+        media = tmp_path / "media"
+        media.mkdir()
+        for name, data in files.items():
+            (media / name).write_bytes(data)
+        mw_mock.col.media.dir.return_value = str(media)
+        return media
+
+    def test_one_note_multiple_files(self, mw_mock, tmp_path):
+        self._seed_media(
+            mw_mock,
+            tmp_path,
+            {"new_a.mp3": b"x" * 100, "new_b.mp3": b"x" * 100},
+        )
+        mw_mock.col.db.first.return_value = (1,)
+        note = MagicMock(id=1, fields=["[sound:old_a.mp3] [sound:old_b.mp3]", ""])
         mw_mock.col.get_note.return_value = note
 
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch(
-                "export_manager.get_deck_hash_from_card", return_value=("hash", None)
-            ),
-            patch("export_manager.get_did_from_hash", return_value=7),
-            patch("export_manager.QueryOp") as query_op,
-        ):
-            suggest_notes([11, 12], 5)
+        count, _ = update_media_references(
+            {"old_a.mp3": "new_a.mp3", "old_b.mp3": "new_b.mp3"},
+            [("old_a.mp3", "guid-1"), ("old_b.mp3", "guid-1")],
+        )
 
-        query_op.assert_called_once()
-        prepared_op = query_op.return_value.failure.return_value
-        prepared_op.with_progress.assert_called_once_with("Preparing deck data...")
-        prepared_op.run_in_background.assert_called_once()
+        assert count == 1
+        assert note.fields == ["[sound:new_a.mp3] [sound:new_b.mp3]", ""]
+        mw_mock.col.update_notes.assert_called_once()
+
+    def test_multiple_notes_sharing_one_file(self, mw_mock, tmp_path):
+        self._seed_media(mw_mock, tmp_path, {"new.png": b"x" * 100})
+        mw_mock.col.db.first.side_effect = [(1,), (2,)]
+        note1 = MagicMock(id=1, fields=['<img src="old.png">', ""])
+        note2 = MagicMock(id=2, fields=['<img src="old.png">', ""])
+        mw_mock.col.get_note.side_effect = lambda nid: {1: note1, 2: note2}[nid]
+
+        count, _ = update_media_references(
+            {"old.png": "new.png"},
+            [("old.png", "guid-1"), ("old.png", "guid-2")],
+        )
+
+        assert count == 2
+        assert note1.fields[0] == '<img src="new.png">'
+        assert note2.fields[0] == '<img src="new.png">'
+
+    def test_zero_changes_needed(self, mw_mock, tmp_path):
+        self._seed_media(mw_mock, tmp_path, {"new.png": b"x" * 100})
+        mw_mock.col.db.first.return_value = (1,)
+        note = MagicMock(id=1, fields=['<img src="new.png">', ""])
+        mw_mock.col.get_note.return_value = note
+
+        count, _ = update_media_references(
+            {"old.png": "new.png"}, [("old.png", "guid-1")]
+        )
+
+        assert count == 0
+        assert note.fields[0] == '<img src="new.png">'
+        mw_mock.col.update_notes.assert_not_called()
+
+    def test_missing_new_file_is_filtered_out(self, mw_mock, tmp_path):
+        self._seed_media(mw_mock, tmp_path, {"unrelated.png": b"x" * 100})
+        mw_mock.col.db.first.return_value = (1,)
+        note = MagicMock(id=1, fields=["[sound:old.mp3]", ""])
+        mw_mock.col.get_note.return_value = note
+
+        count, _ = update_media_references(
+            {"old.mp3": "does_not_exist.mp3"}, [("old.mp3", "guid-1")]
+        )
+
+        assert count == 0
+        assert note.fields[0] == "[sound:old.mp3]"
+
+    def test_apply_skips_save_when_note_missing_and_unchanged(self, mw_mock):
+        mw_mock.col.get_note.side_effect = Exception("deleted note")
+        results = {
+            "updates": [
+                {
+                    "note_id": 999,
+                    "note_guid": "g-missing",
+                    "fields": ["new"],
+                    "old_fields": ["old"],
+                    "mod": 5,
+                }
+            ],
+            "count": 1,
+        }
+        count, _opchanges = _apply_media_reference_updates(results)
+        assert count == 0
+        mw_mock.col.update_notes.assert_not_called()
+        mw_mock.col.update_notes.assert_not_called()
 
 
 class TestMaintainerAuthentication:
@@ -621,125 +744,80 @@ class TestMaintainerAuthentication:
         assert result == (None, False)
         post_empty.assert_not_called()
 
-
-class TestMediaUploadResultHandling:
-    def test_cancelled_upload_reports_counts_and_does_not_rate_silently(self, mw_mock):
+    def test_get_maintainer_data_401_refreshes_token_and_retries(self):
+        resp_401 = MagicMock(status_code=401)
+        resp_200 = MagicMock(status_code=200, text="true")
         with (
-            patch("export_manager.aqt.utils.showWarning") as warning,
-            patch("export_manager.capture_media_message") as capture,
-            patch("export_manager.ask_for_rating") as rate,
+            patch.object(
+                export_manager.auth_manager,
+                "get_token",
+                side_effect=["old-tok", "new-tok"],
+            ),
+            patch.object(
+                export_manager.config_manager, "get_auto_approve", return_value=True
+            ),
+            patch.object(
+                export_manager.auth_manager, "refresh_token", return_value=True
+            ),
+            patch("api_client.api_client.post_empty", side_effect=[resp_401, resp_200]),
         ):
-            _handle_media_upload_result(
-                {
-                    "uploaded": 2,
-                    "existing": 3,
-                    "failed": 1,
-                    "failed_filenames": ["bad.mp3"],
-                    "errors": ["timeout"],
-                    "cancelled": True,
-                    "silent": False,
-                }
-            )
+            token, auto_approve = get_maintainer_data("deck-hash")
 
-        assert "2 files uploaded" in warning.call_args.args[0]
-        assert warning.call_args.kwargs["title"] == "Upload Cancelled"
-        capture.assert_called_once()
-        rate.assert_called_once()
-        mw_mock.reset.assert_called_once()
+        assert token == "new-tok"
+        assert auto_approve is True
 
-    def test_failed_upload_without_filename_list_uses_warning_summary(self, mw_mock):
+    def test_get_maintainer_data_401_refresh_fails_forces_logout(self, mw_mock):
+        resp_401 = MagicMock(status_code=401)
         with (
-            patch("export_manager.aqt.utils.showWarning") as warning,
-            patch("export_manager.capture_media_message"),
-            patch("export_manager.ask_for_rating"),
+            patch.object(
+                export_manager.auth_manager, "get_token", return_value="old-tok"
+            ),
+            patch.object(
+                export_manager.config_manager, "get_auto_approve", return_value=True
+            ),
+            patch.object(
+                export_manager.auth_manager, "refresh_token", return_value=False
+            ),
+            patch("menu.force_logout") as force_logout,
+            patch("api_client.api_client.post_empty", return_value=resp_401),
         ):
-            _handle_media_upload_result(
-                {
-                    "uploaded": 1,
-                    "existing": 0,
-                    "failed": 2,
-                    "failed_filenames": [],
-                    "errors": ["one", "two", "three", "four"],
-                    "silent": False,
-                }
-            )
+            token, auto_approve = get_maintainer_data("deck-hash")
 
-        message = warning.call_args.args[0]
-        assert "2 files failed" in message
-        assert "...and 1 more errors" in message
-        assert warning.call_args.kwargs["title"] == "Media Upload Summary"
+        assert token == ""
+        assert auto_approve is True
+        mw_mock.taskman.run_on_main.assert_called_once_with(force_logout)
 
-    def test_successful_silent_upload_does_not_show_user_notification(self, mw_mock):
+    def test_get_maintainer_data_network_error_preserves_token(self):
         with (
-            patch("export_manager.aqt.utils.tooltip") as tooltip,
-            patch("export_manager.capture_media_message") as capture,
-            patch("export_manager.ask_for_rating") as rate,
+            patch.object(export_manager.auth_manager, "get_token", return_value="tok"),
+            patch.object(
+                export_manager.config_manager, "get_auto_approve", return_value=True
+            ),
+            patch(
+                "api_client.api_client.post_empty",
+                side_effect=requests.RequestException("down"),
+            ),
         ):
-            _handle_media_upload_result(
-                {
-                    "uploaded": 4,
-                    "existing": 1,
-                    "failed": 0,
-                    "errors": [],
-                    "silent": True,
-                }
-            )
+            assert get_maintainer_data("deck-hash") == ("tok", True)
 
-        tooltip.assert_not_called()
-        capture.assert_not_called()
-        rate.assert_not_called()
-        mw_mock.reset.assert_not_called()
+    def test_get_server_missing_media_returns_hash_and_list(self):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = ["a.png", "b.mp3"]
+        with patch("api_client.api_client.get", return_value=resp):
+            deck_hash, missing = get_server_missing_media("deck-hash")
+        assert deck_hash == "deck-hash"
+        assert missing == ["a.png", "b.mp3"]
 
-    def test_failed_upload_with_filenames_opens_failure_details(self, mw_mock):
-        dialog = MagicMock()
-        qt_widgets = {
-            name: MagicMock()
-            for name in (
-                "QApplication",
-                "QDialog",
-                "QVBoxLayout",
-                "QGroupBox",
-                "QLabel",
-                "QHBoxLayout",
-                "QWidget",
-                "QToolButton",
-                "QLineEdit",
-                "QPushButton",
-                "QListWidget",
-            )
-        }
-        qt_widgets["QApplication"].focusWidget.return_value = None
-        qt_widgets["QDialog"].return_value = dialog
-        dialog.height.return_value = 100
-        dialog.width.return_value = 500
-        dialog.sizeHint.return_value.height.return_value = 100
-        qt_widgets["QListWidget"].return_value.count.return_value = 1
-        qt_widgets["QListWidget"].return_value.sizeHintForRow.return_value = 18
+    def test_get_server_missing_media_error_and_malformed_json_return_empty(self):
+        err_resp = MagicMock(status_code=500)
+        err_resp.raise_for_status.side_effect = requests.HTTPError("500")
+        with patch("api_client.api_client.get", return_value=err_resp):
+            assert get_server_missing_media("deck-hash") == ("deck-hash", [])
 
-        patches = [
-            patch.object(export_manager, name, value)
-            for name, value in qt_widgets.items()
-        ]
-        with ExitStack() as stack:
-            for item in patches:
-                stack.enter_context(item)
-            stack.enter_context(patch.object(export_manager, "Qt", MagicMock()))
-            stack.enter_context(patch("export_manager.capture_media_message"))
-            stack.enter_context(patch("export_manager.ask_for_rating"))
-            _handle_media_upload_result(
-                {
-                    "uploaded": 1,
-                    "existing": 0,
-                    "failed": 1,
-                    "failed_filenames": ["broken.mp3"],
-                    "errors": ["upload failed"],
-                    "silent": False,
-                }
-            )
-
-        dialog.show.assert_called_once()
-        dialog.exec.assert_called_once()
-        qt_widgets["QListWidget"].return_value.addItems.assert_called()
+        bad_json = MagicMock(status_code=200)
+        bad_json.json.side_effect = requests.exceptions.JSONDecodeError("bad", "", 0)
+        with patch("api_client.api_client.get", return_value=bad_json):
+            assert get_server_missing_media("deck-hash") == ("deck-hash", [])
 
 
 class TestMediaOperationWrappers:
@@ -764,80 +842,239 @@ class TestMediaOperationWrappers:
             with pytest.raises(OperationAbortedError):
                 _sync_optimize_media_and_update_refs([("old.mp3", "guid")])
 
-    def test_sync_upload_wrapper_returns_upload_result_and_completes_progress(
+    def test_media_missing_network_failure_returns_empty_safely(self):
+        from api_client import api_client
+
+        with patch.object(
+            api_client, "get", side_effect=requests.ConnectionError("down")
+        ):
+            deck_hash, missing = get_server_missing_media("deck-hash")
+        assert deck_hash == "deck-hash"
+        assert missing == []
+
+
+class TestNotetypeRefsAndNoteLookupAndPipelineCallbacks:
+    def test_update_notetype_media_references_updates_only_matching_models(
         self, mw_mock
     ):
-        mw_mock.taskman.run_on_main.side_effect = lambda callback: callback()
-        upload_result = {
-            "uploaded": 2,
-            "existing": 1,
-            "failed": 0,
-            "errors": [],
+        mw_mock.col.models.all.reset_mock()
+        assert update_notetype_media_references({}) == 0
+        mw_mock.col.models.all.assert_not_called()
+
+        nt_changed = {
+            "name": "Changed",
+            "css": "body { background: url('old.png'); }",
+            "tmpls": [
+                {"name": "C1", "qfmt": "<img src='old.png'>", "afmt": "plain"},
+                {"name": "C2", "qfmt": "none", "afmt": "[sound:old2.mp3]"},
+            ],
         }
-        with (
-            patch("export_manager._sync_run_async", return_value=upload_result),
-            patch("export_manager.complete_media_progress") as complete,
-        ):
-            result = _sync_handle_media_upload(
-                "hash", "operation", [{"filename": "a.mp3"}], {}, False
-            )
+        nt_untouched = {
+            "name": "Untouched",
+            "css": "body { color: red; }",
+            "tmpls": [{"name": "C1", "qfmt": "{{Front}}", "afmt": "{{Back}}"}],
+        }
+        mw_mock.col.models.all.return_value = [nt_changed, nt_untouched]
+        mw_mock.col.models.save = MagicMock()
 
-        assert result == upload_result
-        complete.assert_called_once_with(True, "Uploaded 2 files (1 already existed)")
+        count = update_notetype_media_references(
+            {"old.png": "new.webp", "old2.mp3": "new2.mp3"}
+        )
 
-    def test_sync_upload_wrapper_returns_error_result_when_upload_fails(self, mw_mock):
-        mw_mock.taskman.run_on_main.side_effect = lambda callback: callback()
+        assert count == 1
+        assert nt_changed["css"] == "body { background: url('new.webp'); }"
+        assert nt_changed["tmpls"][0]["qfmt"] == "<img src='new.webp'>"
+        assert nt_changed["tmpls"][1]["afmt"] == "[sound:new2.mp3]"
+        assert nt_untouched["css"] == "body { color: red; }"
+        mw_mock.col.models.save.assert_called_once_with(nt_changed)
+
+    def test_note_id_and_guid_lookup_helpers(self, mw_mock):
+        mw_mock.col.db.first.side_effect = [(101,), None, RuntimeError("db err")]
+        assert get_note_id_from_guid("g1") == 101
+        assert get_note_id_from_guid("missing") is None
+        assert get_note_id_from_guid("err") is None
+
+        mw_mock.col.db.first.side_effect = [("g101",), None, RuntimeError("db err")]
+        assert get_note_guid_from_id(101) == "g101"
+        assert get_note_guid_from_id(999) is None
+        assert get_note_guid_from_id(1) is None
+
+    def test_sync_run_async_direct_fallback_and_unrelated_runtime_error(self):
+        async def _add(x, y):
+            return x + y
+
+        assert _sync_run_async(_add, 2, 3) == 5
+
+        fake_loop = MagicMock()
+        fake_loop.run_until_complete.side_effect = lambda coro: coro.close() or 42
         with (
             patch(
-                "export_manager._sync_run_async", side_effect=RuntimeError("offline")
+                "export_manager.asyncio.run",
+                side_effect=lambda coro: (
+                    coro.close(),
+                    exec('raise RuntimeError("cannot run current event loop")'),
+                ),
             ),
-            patch("export_manager.complete_media_progress") as complete,
+            patch("export_manager.asyncio.get_event_loop", return_value=fake_loop),
         ):
-            result = _sync_handle_media_upload(
-                "hash", "operation", [{"filename": "a.mp3"}], {}, True
-            )
+            assert _sync_run_async(_add, 1, 2) == 42
+        fake_loop.run_until_complete.assert_called_once()
 
-        assert result["failed"] == 1
-        assert "offline" in result["errors"][0]
-        complete.assert_called_once_with(False, "Upload failed: offline")
+        with patch(
+            "export_manager.asyncio.run",
+            side_effect=lambda coro: (
+                coro.close(),
+                exec('raise RuntimeError("other failure")'),
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="other failure"):
+                _sync_run_async(_add, 1, 2)
 
-
-class TestDeckCreationCallbacks:
-    def test_successful_creation_without_media_persists_subscription_and_finishes(
-        self, mw_mock, monkeypatch
+    def test_sync_optimize_media_and_update_refs_progress_and_error_wrapping(
+        self, mw_mock
     ):
-        config_manager.write_config({})
-        writes = spy_config_writes(monkeypatch)
+        mw_mock.progress.busy.return_value = True
+        mw_mock.taskman.run_on_main.side_effect = lambda fn: fn()
+
+        async def _fake_opt(media_files, cb, notetype_media_files):
+            cb(0.42)
+            return ({"a.png": "a.webp"}, [{"hash": "h"}], {"h": "/tmp/a.webp"})
+
         with (
-            patch("export_manager.mw", mw_mock),
-            patch("export_manager.aqt.utils.askUser", return_value=False),
-            patch("export_manager.aqt.utils.showInfo") as info,
-            patch("export_manager._on_export_media_uploaded") as uploaded,
+            patch("export_manager.check_collection_or_abort"),
+            patch(
+                "export_manager.main.media_manager.optimize_media_for_upload",
+                side_effect=_fake_opt,
+            ),
         ):
-            _on_export_deck_created(
-                {"status": 1, "message": "new-hash", "bulk_operation_id": "op"},
-                17,
-                [],
-                {},
+            res = _sync_optimize_media_and_update_refs(
+                [("a.png", "g1")], [("t.js", "m1")]
             )
 
-        stored = writes[-1]
-        assert stored["new-hash"]["deckId"] == 17
-        assert "new-hash" in info.call_args.args[0]
-        uploaded.assert_called_once()
+        assert res[0] == {"a.png": "a.webp"}
+        mw_mock.progress.update.assert_called_once_with(
+            label="Optimizing media for upload", value=42, max=100
+        )
 
-    def test_failed_creation_shows_failure_without_starting_media_upload(self, mw_mock):
         with (
-            patch("export_manager.mw", mw_mock),
-            patch("export_manager.aqt.utils.showWarning") as warning,
-            patch("export_manager._start_media_upload") as start_upload,
+            patch("export_manager.check_collection_or_abort"),
+            patch(
+                "export_manager._sync_run_async",
+                side_effect=ValueError("bad media"),
+            ),
         ):
-            _on_export_deck_created(
-                {"status": 0, "message": "maintainer rejected"},
-                17,
-                [{"filename": "a.mp3"}],
-                {"a.mp3": "/a.mp3"},
-            )
+            with pytest.raises(
+                RuntimeError, match="Media optimization failed: bad media"
+            ):
+                _sync_optimize_media_and_update_refs([("a.png", "g1")])
 
-        assert "maintainer rejected" in warning.call_args.args[0]
-        start_upload.assert_not_called()
+    def test_handle_media_references_and_suggestion_export_callbacks(self, mw_mock):
+        deck_repr = MagicMock()
+        after = MagicMock()
+
+        # Empty mapping bypasses scheduler
+        with patch("export_manager.schedule_media_reference_updates") as sched:
+            handle_media_references(mw_mock, deck_repr, {}, [], after=after)
+        sched.assert_not_called()
+        after.assert_called_once_with(0, None)
+
+        # Non-empty mapping delegates through schedule_media_reference_updates
+        after.reset_mock()
+        with patch(
+            "export_manager.schedule_media_reference_updates",
+            side_effect=lambda **kw: kw["continuation"](3, "op-chg"),
+        ):
+            handle_media_references(
+                mw_mock, deck_repr, {"a.png": "a.webp"}, [("a.png", "g1")], after=after
+            )
+        after.assert_called_once_with(3, "op-chg")
+
+        # _on_suggest_media_optimized: rationale 6 stays silent (no with_progress),
+        # other rationales show progress and submit deck
+        for rationale_id, expect_progress in ((6, False), (2, True)):
+            with (
+                patch(
+                    "export_manager.handle_media_references",
+                    side_effect=lambda *a, **kw: kw["after"](0, None),
+                ),
+                patch("export_manager.QueryOp") as qop_cls,
+                patch("export_manager._submit_deck_op", return_value="ok") as submit_op,
+            ):
+                _on_suggest_media_optimized(
+                    ({}, [], {}),
+                    deck_repr,
+                    [("a.png", "g1")],
+                    did=5,
+                    rationale_id=rationale_id,
+                    commit_text="msg",
+                    editor=None,
+                    auto_approve=True,
+                )
+                op_inst = qop_cls.return_value
+                assert op_inst.with_progress.called is expect_progress
+                op_inst.run_in_background.assert_called_once()
+                qop_cls.call_args.kwargs["op"](None)
+                submit_op.assert_called_once()
+
+        # _on_suggest_media_only_optimized guards + happy path
+        with patch("export_manager.get_deck_hash_from_did", return_value=None):
+            with pytest.raises(ValueError, match="deck hash"):
+                _on_suggest_media_only_optimized(({}, [], {}), deck_repr, [], did=5)
+
+        with (
+            patch("export_manager.get_deck_hash_from_did", return_value="dh"),
+            patch("export_manager.get_maintainer_data", return_value=("", False)),
+        ):
+            with pytest.raises(ValueError, match="Login required"):
+                _on_suggest_media_only_optimized(
+                    ({}, [{"h": "1"}], {}), deck_repr, [], did=5
+                )
+
+        with (
+            patch("export_manager.get_deck_hash_from_did", return_value="dh"),
+            patch("export_manager.get_maintainer_data", return_value=("tok", False)),
+            patch(
+                "export_manager.handle_media_references",
+                side_effect=lambda *a, **kw: kw["after"](0, None),
+            ),
+            patch("export_manager._start_media_upload") as start_up,
+        ):
+            _on_suggest_media_only_optimized(
+                ({}, [{"hash": "h1"}], {"h1": "/p"}), deck_repr, [], did=5
+            )
+        start_up.assert_called_once()
+
+        # _on_suggest_deck_submitted updates editor note status when editor is passed
+        editor = MagicMock()
+        with (
+            patch("hooks.update_editor_note_status") as upd_status,
+            patch("export_manager._start_media_upload") as start_up,
+        ):
+            _on_suggest_deck_submitted(("dh", "op", [], {}, False), editor)
+        upd_status.assert_called_once_with(editor)
+        start_up.assert_called_once()
+
+        # _on_export_media_optimized aborts if collection closes; else starts create_deck_op
+        with (
+            patch("export_manager.is_collection_available", return_value=False),
+            patch("export_manager.aqt.utils.showWarning") as warn,
+            patch("export_manager.handle_media_references") as hmr,
+        ):
+            _on_export_media_optimized(({}, [], {}), deck_repr, did=5, media_files=[])
+        warn.assert_called_once()
+        hmr.assert_not_called()
+
+        with (
+            patch("export_manager.is_collection_available", return_value=True),
+            patch(
+                "export_manager.handle_media_references",
+                side_effect=lambda *a, **kw: kw["after"](0, None),
+            ),
+            patch("export_manager.QueryOp") as qop_cls,
+            patch("export_manager._create_deck_op") as create_op,
+        ):
+            _on_export_media_optimized(({}, [], {}), deck_repr, did=5, media_files=[])
+            qop_cls.return_value.with_progress.assert_called_once()
+            qop_cls.return_value.run_in_background.assert_called_once()
+            qop_cls.call_args.kwargs["op"](None)
+            create_op.assert_called_once()

@@ -39,16 +39,6 @@ from crowd_anki.representation.deck import Deck
 from crowd_anki.representation.note_model import NotetypeSaveError
 
 # ──────────────────────────────────────────────────────────────────────
-# CacheBootstrapError
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestCacheBootstrapError:
-    def test_is_runtime_error(self):
-        assert issubclass(CacheBootstrapError, RuntimeError)
-
-
-# ──────────────────────────────────────────────────────────────────────
 # _fetch_manifest
 # ──────────────────────────────────────────────────────────────────────
 
@@ -95,6 +85,41 @@ class TestFetchManifest:
         mock_resp.raise_for_status.assert_called_once_with()
         mock_resp.json.assert_called_once_with()
 
+    @pytest.mark.parametrize(
+        "bad_url",
+        ["file:///etc/passwd", "ftp://example.com/m.json", "https:///m.json", ""],
+    )
+    def test_rejects_disallowed_or_empty_urls(self, bad_url):
+        with patch("import_manager.requests.get") as mock_get:
+            with pytest.raises(CacheBootstrapError):
+                _fetch_manifest(bad_url)
+        mock_get.assert_not_called()
+
+    @patch("import_manager.requests.get")
+    def test_rejects_non_dict_json_manifest(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.headers = {}
+        mock_resp.iter_content.return_value = [b'["list"]']
+        mock_resp.json.return_value = ["list"]
+        mock_get.return_value = mock_resp
+
+        with pytest.raises(CacheBootstrapError):
+            _fetch_manifest("https://example.com/list.json")
+
+    @patch("import_manager.requests.get")
+    def test_rejects_oversized_manifest(self, mock_get, monkeypatch):
+        monkeypatch.setattr(import_manager, "MAX_MANIFEST_BYTES", 16)
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.headers = {"Content-Length": "32"}
+        mock_resp.content = b"x" * 32
+        mock_resp.json.return_value = {"ok": True}
+        mock_get.return_value = mock_resp
+
+        with pytest.raises(CacheBootstrapError, match="maximum allowed size"):
+            _fetch_manifest("https://example.com/big.json")
+
 
 # ──────────────────────────────────────────────────────────────────────
 # _safe_destination
@@ -118,6 +143,29 @@ class TestSafeDestination:
         """Relative path that resolves safely should succeed."""
         result = _safe_destination(tmp_path, "subdir/../image.png")
         assert result == (tmp_path / "image.png").resolve()
+
+    def test_symlink_escape_in_parent_directory_raises(self, tmp_path):
+        media_dir = tmp_path / "media"
+        outside_dir = tmp_path / "outside"
+        media_dir.mkdir()
+        outside_dir.mkdir()
+        link = media_dir / "subdir"
+        try:
+            link.symlink_to(outside_dir, target_is_directory=True)
+        except OSError:
+            # Windows without Developer Mode raises WinError 1314 on symlink creation.
+            with patch.object(
+                Path,
+                "is_symlink",
+                autospec=True,
+                side_effect=lambda self: self.name == "subdir",
+            ):
+                with pytest.raises(CacheBootstrapError, match="[Ss]ymlink"):
+                    _safe_destination(media_dir, "subdir/escape.png")
+            return
+
+        with pytest.raises(CacheBootstrapError, match="escapes target|[Ss]ymlink"):
+            _safe_destination(media_dir, "subdir/escape.png")
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -517,6 +565,146 @@ class TestCollectionMutatingImportOperations:
         mw_mock.reset.assert_called_once()
         mw_mock.taskman.run_on_main.assert_called_once()
 
+    def test_on_deck_installed_parses_deck_last_modified_into_timestamp(self, mw_mock):
+        config_manager.write_config(
+            {"hash1": {"deckId": 0, "timestamp": "2020-01-01 00:00:00"}}
+        )
+        deck = MagicMock()
+        deck.anki_dict = {"name": "Imported"}
+        subscription = {
+            "deck_hash": "hash1",
+            "stats_enabled": False,
+            "deleted_notes": [],
+            "deck_last_modified": "2026-09-24T12:34:56Z",
+        }
+        mw_mock.col.decks.id.return_value = 44
+
+        with (
+            patch("import_manager.is_collection_available", return_value=True),
+            patch("import_manager.ask_for_rating"),
+            patch("import_manager._handle_stats_sharing_after_import"),
+        ):
+            _on_deck_installed(
+                (1, {"success": True}),
+                deck,
+                subscription,
+                input_hash="hash1",
+                update_timestamp_after=True,
+            )
+
+        assert config_manager.get_stored_config()["hash1"]["timestamp"] == (
+            "2026-09-24 12:34:56"
+        )
+
+    def test_handle_stats_sharing_skips_when_consent_cannot_be_recorded(self, mw_mock):
+        config_manager.write_config({"hash1": {"deckId": 5, "stats_enabled": True}})
+        with (
+            patch("import_manager.consent.can_record_consent", return_value=False),
+            patch("import_manager.consent.needs_prompt") as needs_prompt,
+            patch("import_manager.ReviewDataConsentDialog") as dialog_cls,
+        ):
+            import_manager._handle_stats_sharing_after_import("hash1", "Deck")
+
+        needs_prompt.assert_not_called()
+        dialog_cls.assert_not_called()
+
+    def test_handle_stats_sharing_prompts_and_records_when_needed(self, mw_mock):
+        config_manager.write_config({"hash1": {"deckId": 5, "stats_enabled": True}})
+        dialog = MagicMock()
+        with (
+            patch("import_manager.consent.can_record_consent", return_value=True),
+            patch("import_manager.consent.needs_prompt", return_value=True),
+            patch(
+                "import_manager.ReviewDataConsentDialog", return_value=dialog
+            ) as dialog_cls,
+        ):
+            import_manager._handle_stats_sharing_after_import("hash1", "Deck")
+
+        dialog_cls.assert_called_once_with("Deck", "hash1", parent=import_manager.mw)
+        dialog.exec.assert_called_once_with()
+
+    def test_show_changelog_popup_empty_changelog_calls_install_directly(self, mw_mock):
+        sub = {"deck_hash": "h1", "changelog": "", "stats_enabled": False}
+        with (
+            patch("import_manager.install_update") as install_mock,
+            patch("import_manager.ChangelogDialog") as dialog_cls,
+        ):
+            import_manager.show_changelog_popup(sub)
+
+        dialog_cls.assert_not_called()
+        install_mock.assert_called_once_with(sub, update_timestamp_after=True)
+
+    def test_show_changelog_popup_accept_reject_and_other_branches(self, mw_mock):
+        sub = {"deck_hash": "h1", "changelog": "Fixed typo", "stats_enabled": False}
+        dialog = MagicMock()
+        dialog.exec.return_value = 1
+        with (
+            patch("import_manager.ChangelogDialog", return_value=dialog),
+            patch("import_manager.install_update") as install_mock,
+            patch("import_manager.postpone_update") as postpone_mock,
+            patch("import_manager.abort_update") as abort_mock,
+        ):
+            import_manager.show_changelog_popup(sub)
+        install_mock.assert_called_once_with(sub, update_timestamp_after=True)
+        postpone_mock.assert_not_called()
+        abort_mock.assert_not_called()
+
+        dialog.exec.return_value = 0
+        with (
+            patch("import_manager.ChangelogDialog", return_value=dialog),
+            patch("import_manager.install_update") as install_mock,
+            patch("import_manager.postpone_update") as postpone_mock,
+            patch("import_manager.abort_update") as abort_mock,
+        ):
+            import_manager.show_changelog_popup(sub)
+        install_mock.assert_not_called()
+        postpone_mock.assert_called_once_with()
+        abort_mock.assert_not_called()
+
+        dialog.exec.return_value = 2
+        with (
+            patch("import_manager.ChangelogDialog", return_value=dialog),
+            patch("import_manager.install_update") as install_mock,
+            patch("import_manager.postpone_update") as postpone_mock,
+            patch("import_manager.abort_update") as abort_mock,
+        ):
+            import_manager.show_changelog_popup(sub)
+        install_mock.assert_not_called()
+        postpone_mock.assert_not_called()
+        abort_mock.assert_called_once_with("h1")
+
+    def test_prep_config_populates_personal_and_home_settings(self, mw_mock):
+        config_manager.write_config(
+            {
+                "settings": {
+                    "suspend_new_cards": True,
+                    "auto_move_cards": True,
+                    "keep_empty_subdecks": False,
+                },
+                "h1": {
+                    "deckId": 5,
+                    "personal_tags": ["my_tag"],
+                    "optional_tags": {"opt": True},
+                    "new_notes_home_deck": 0,
+                },
+            }
+        )
+        mw_mock.col.decks.name_if_exists.return_value = "MyHomeDeck"
+        cfg = import_manager.prep_config(
+            protected_fields=[{"name": "Basic", "fields": [{"name": "Extra"}]}],
+            optional_tags={"opt": True},
+            has_optional_tags=True,
+            deck_hash="h1",
+        )
+        assert cfg.home_deck == "MyHomeDeck"
+        assert cfg.new_notes_home_deck == "MyHomeDeck"
+        assert "AnkiCollab_Protect" in cfg.personal_tags
+        assert "AnkiCollab_Personal" in cfg.personal_tags
+        assert "my_tag" in cfg.personal_tags
+        assert cfg.has_optional_tags is True
+        assert cfg.suspend_new_cards is True
+        assert cfg.is_personal_field("Basic", "Extra") is True
+
 
 # ──────────────────────────────────────────────────────────────────────
 # _extract_media_entries — new hardening (symlinks, macOS junk, dirs)
@@ -574,167 +762,128 @@ class TestExtractMediaEntriesHardening:
         assert count == 1
         assert (media_dir / "subdir" / "img.png").exists()
 
+    def test_rejects_oversized_media_entry(self, tmp_path, mw_mock, monkeypatch):
+        monkeypatch.setattr(import_manager, "MAX_MEDIA_ENTRY_BYTES", 32)
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        mw_mock.col.media.dir.return_value = str(media_dir)
 
-# ──────────────────────────────────────────────────────────────────────
-# async_start_pull — cache archive refresh / abort / error handling
-# ──────────────────────────────────────────────────────────────────────
+        zip_path = tmp_path / "big_entry.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("huge.png", b"A" * 64)
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            with pytest.raises(CacheBootstrapError):
+                _extract_media_entries(zf, {"path_prefix": ""})
+        assert not (media_dir / "huge.png").exists()
+
+    def test_rejects_oversized_total_extracted_media(
+        self, tmp_path, mw_mock, monkeypatch
+    ):
+        monkeypatch.setattr(import_manager, "MAX_EXTRACTED_MEDIA_BYTES", 50)
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        mw_mock.col.media.dir.return_value = str(media_dir)
+
+        zip_path = tmp_path / "big_total.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("a.png", b"A" * 30)
+            zf.writestr("b.png", b"B" * 30)
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            with pytest.raises(CacheBootstrapError):
+                _extract_media_entries(zf, {"path_prefix": ""})
+        assert not (media_dir / "b.png").exists()
+
+    def test_rejects_too_many_archive_entries(self, tmp_path, mw_mock, monkeypatch):
+        monkeypatch.setattr(import_manager, "MAX_ARCHIVE_ENTRY_COUNT", 2)
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        mw_mock.col.media.dir.return_value = str(media_dir)
+
+        zip_path = tmp_path / "many.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("a.png", b"1")
+            zf.writestr("b.png", b"2")
+            zf.writestr("c.png", b"3")
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            with pytest.raises(CacheBootstrapError):
+                _extract_media_entries(zf, {"path_prefix": ""})
+
+    def test_removes_partial_destination_on_midstream_read_error(
+        self, tmp_path, mw_mock
+    ):
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        mw_mock.col.media.dir.return_value = str(media_dir)
+
+        class _FailingStream:
+            def __init__(self):
+                self._calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=-1):
+                self._calls += 1
+                if self._calls == 1:
+                    return b"partial-bytes"
+                raise RuntimeError("corrupt stream")
+
+        info = zipfile.ZipInfo("broken.png")
+        info.file_size = 20
+        zf = MagicMock()
+        zf.infolist.return_value = [info]
+        zf.open.return_value = _FailingStream()
+
+        with pytest.raises(RuntimeError, match="corrupt stream"):
+            _extract_media_entries(zf, {"path_prefix": ""})
+        assert not (media_dir / "broken.png").exists()
+
+    def test_safe_gzip_decompress_rejects_bomb(self):
+        payload = gzip.compress(b"x" * 128)
+        with pytest.raises(CacheBootstrapError, match="exceeded size limit"):
+            import_manager._safe_gzip_decompress(payload, max_bytes=32)
+
+    def test_safe_gzip_decompress_roundtrips_small_payload(self):
+        data = b'{"deck": "ok"}'
+        assert import_manager._safe_gzip_decompress(gzip.compress(data)) == data
 
 
-def _encode_pull_response(payload: dict) -> bytes:
-    """Mirror the server's base64(gzip(json)) encoding."""
-    return base64.b64encode(gzip.compress(json.dumps(payload).encode("utf-8")))
+class TestHomeDecks:
+    def test_get_home_deck_returns_deck_name(self, mw_mock):
+        mw_mock.col.decks.name_if_exists.return_value = "MyHome"
+        with patch("import_manager.DeckManager") as m_dm:
+            m_dm.return_value.get_by_hash.return_value = {"deckId": 5}
+            assert import_manager.get_home_deck("hash1") == "MyHome"
 
+    def test_get_home_deck_unregistered(self, mw_mock):
+        with patch("import_manager.DeckManager") as m_dm:
+            m_dm.return_value.get_by_hash.return_value = {"deckId": 0}
+            assert import_manager.get_home_deck("hash1") is None
 
-def _fake_pull_response(payload: dict, status_code: int = 200):
-    resp = MagicMock()
-    resp.status_code = status_code
-    resp.content = _encode_pull_response(payload)
-    return resp
+    def test_get_new_notes_home_deck_uses_new_notes_deck(self, mw_mock):
+        mw_mock.col.decks.name_if_exists.side_effect = lambda did: (
+            "NewNotes" if did == 9 else "Home"
+        )
+        with patch("import_manager.DeckManager") as m_dm:
+            m_dm.return_value.get_by_hash.return_value = {
+                "deckId": 5,
+                "new_notes_home_deck": 9,
+            }
+            assert import_manager.get_new_notes_home_deck("hash1") == "NewNotes"
 
-
-class TestAsyncStartPullCacheRefresh:
-    def test_expired_archive_url_triggers_refresh(self, mw_mock):
-        """CacheArchiveRefreshError should cause a second /pullChanges call."""
-        config = {"h1": {"deckId": 0, "timestamp": "2025-01-01 00:00:00"}}
-        config_manager.write_config(config)
-
-        fake_resp = _fake_pull_response({"h1": "payload"})
-
-        with (
-            patch("import_manager.remove_nonexistent_decks"),
-            patch(
-                "import_manager.api_client.post_json", return_value=fake_resp
-            ) as mock_post,
-            patch(
-                "import_manager._resolve_cache_bootstrap_entries",
-                side_effect=[
-                    CacheArchiveRefreshError("expired"),
-                    [{"deck": {"name": "Refreshed"}}],
-                ],
-            ),
-        ):
-            result = async_start_pull(None)
-
-        assert result == ([{"deck": {"name": "Refreshed"}}], None, False)
-        assert mock_post.call_count == 2  # initial + refresh
-
-    def test_refresh_failure_surfaces_error(self, mw_mock):
-        """If the refreshed URL also fails, we must abort with a user error."""
-        config = {"h1": {"deckId": 0}}
-        config_manager.write_config(config)
-
-        fake_resp = _fake_pull_response({"h1": "payload"})
-
-        with (
-            patch("import_manager.remove_nonexistent_decks"),
-            patch("import_manager.api_client.post_json", return_value=fake_resp),
-            patch(
-                "import_manager._resolve_cache_bootstrap_entries",
-                side_effect=[
-                    CacheArchiveRefreshError("expired"),
-                    CacheBootstrapError("still broken"),
-                ],
-            ),
-            patch("import_manager._notify_cache_bootstrap_failure") as mock_notify,
-        ):
-            result = async_start_pull(None)
-
-        assert result == (None, None, False)
-        mock_notify.assert_called_once()
-
-    def test_cache_bootstrap_error_surfaces_error(self, mw_mock):
-        """A plain CacheBootstrapError shows the user-facing error, no refresh."""
-        config = {"h1": {"deckId": 0}}
-        config_manager.write_config(config)
-
-        fake_resp = _fake_pull_response({"h1": "payload"})
-
-        with (
-            patch("import_manager.remove_nonexistent_decks"),
-            patch(
-                "import_manager.api_client.post_json", return_value=fake_resp
-            ) as mock_post,
-            patch(
-                "import_manager._resolve_cache_bootstrap_entries",
-                side_effect=CacheBootstrapError("bad manifest"),
-            ),
-            patch("import_manager._notify_cache_bootstrap_failure") as mock_notify,
-        ):
-            result = async_start_pull(None)
-
-        assert result == (None, None, False)
-        mock_notify.assert_called_once()
-        assert mock_post.call_count == 1  # no refresh attempted
-
-    def test_abort_removes_pending_subscription(self, mw_mock):
-        """OperationAbortedError with an input_hash must clean up the config."""
-        config = {"h1": {"deckId": 0, "timestamp": "2025-01-01 00:00:00"}}
-        config_manager.write_config(config)
-
-        fake_resp = _fake_pull_response({"h1": "payload"})
-
-        with (
-            patch("import_manager.remove_nonexistent_decks"),
-            patch("import_manager.api_client.post_json", return_value=fake_resp),
-            patch(
-                "import_manager._resolve_cache_bootstrap_entries",
-                side_effect=OperationAbortedError("cancelled"),
-            ),
-            patch("import_manager._remove_subscription_from_config") as mock_remove,
-        ):
-            result = async_start_pull("h1")
-
-        assert result == (None, None, True)
-        mock_remove.assert_called_once_with("h1")
-
-    def test_abort_without_input_hash_keeps_config(self, mw_mock):
-        """An update (no input_hash) must not purge the subscription."""
-        config = {"h1": {"deckId": 1, "timestamp": "2025-01-01 00:00:00"}}
-        config_manager.write_config(config)
-
-        fake_resp = _fake_pull_response({"h1": "payload"})
-
-        with (
-            patch("import_manager.remove_nonexistent_decks"),
-            patch("import_manager.api_client.post_json", return_value=fake_resp),
-            patch(
-                "import_manager._resolve_cache_bootstrap_entries",
-                side_effect=OperationAbortedError("cancelled"),
-            ),
-            patch("import_manager._remove_subscription_from_config") as mock_remove,
-        ):
-            result = async_start_pull(None)
-
-        assert result == (None, None, True)
-        mock_remove.assert_not_called()
-
-    def test_server_error_response_returns_none(self, mw_mock):
-        """Non-200/401 responses must return the sentinel tuple, not crash."""
-        config = {"h1": {"deckId": 0}}
-        config_manager.write_config(config)
-
-        fake_resp = MagicMock()
-        fake_resp.status_code = 500
-
-        with (
-            patch("import_manager.remove_nonexistent_decks"),
-            patch("import_manager.api_client.post_json", return_value=fake_resp),
-        ):
-            result = async_start_pull(None)
-
-        assert result == (None, None, False)
-
-    def test_unauthorized_response_returns_none(self, mw_mock):
-        config = {"h1": {"deckId": 0}}
-        config_manager.write_config(config)
-
-        fake_resp = MagicMock()
-        fake_resp.status_code = 401
-
-        with (
-            patch("import_manager.remove_nonexistent_decks"),
-            patch("import_manager.api_client.post_json", return_value=fake_resp),
-        ):
-            result = async_start_pull(None)
-
-        assert result == (None, None, False)
+    def test_get_new_notes_home_deck_falls_back_to_home(self, mw_mock):
+        mw_mock.col.decks.name_if_exists.side_effect = lambda did: (
+            "Home" if did == 5 else None
+        )
+        with patch("import_manager.DeckManager") as m_dm:
+            m_dm.return_value.get_by_hash.return_value = {
+                "deckId": 5,
+                "new_notes_home_deck": 0,
+            }
+            assert import_manager.get_new_notes_home_deck("hash1") == "Home"
