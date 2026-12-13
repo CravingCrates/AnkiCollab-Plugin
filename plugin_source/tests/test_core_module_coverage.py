@@ -33,6 +33,7 @@ CORE_MODULES = [
     "media_exporter",
     "media_optimizer",
     "note_status",
+    "collab_status_view",
     "stats",
     "utils",
     "menu",

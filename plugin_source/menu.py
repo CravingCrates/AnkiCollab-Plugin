@@ -1313,7 +1313,7 @@ def show_global_settings_dialog(parent_dialog):
     review_badge_cb.setStyleSheet(checkbox_style)
     review_badge_cb.setChecked(bool(settings.get("show_review_status_badge", False)))
     review_badge_cb.setToolTip(
-        "Adds a small label to the corner of cards from your subscribed decks"
+        "Shows a small status label at the top of cards from your subscribed decks during review"
     )
 
     global_layout.addWidget(pull_on_startup_cb)

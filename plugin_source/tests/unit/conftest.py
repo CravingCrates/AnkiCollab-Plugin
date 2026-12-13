@@ -33,6 +33,7 @@ _MW_MODULES = [
     "notifications_center",
     "menu",
     "hooks",
+    "collab_status_view",
     "sentry_integration",
 ]
 

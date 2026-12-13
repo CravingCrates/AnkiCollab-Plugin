@@ -173,6 +173,54 @@ class TestStatus:
             == config_manager.profile_dir("Medicine") / note_status.DB_FILE_NAME
         )
 
+    def test_readonly_methods_on_missing_db_do_not_create_file(self, store):
+        assert not store.path.exists()
+        assert store.status("a", "deck1") is NoteStatus.UNKNOWN
+        assert store.statuses([("a", "deck1")]) == {("a", "deck1"): NoteStatus.UNKNOWN}
+        assert store.statuses([]) == {}
+        assert store.complete_decks() == set()
+        assert not store.path.exists()
+
+    def test_statuses_matches_status_for_small_and_bulk_batches(self, store):
+        # > 32 notes exercises the bulk-scan branch; deck2 has <= 32 (point-query branch).
+        bulk_on = [f"on_{i}" for i in range(25)]
+        bulk_del = [f"del_{i}" for i in range(10)]
+        bulk_off = [f"off_{i}" for i in range(15)]
+        store.add_notes("deck1", bulk_on)
+        store.mark_deleted("deck1", bulk_del)
+        store.mark_complete("deck1")
+        store.add_notes("deck2", ["d2_on"])
+
+        pairs = (
+            [(g, "deck1") for g in bulk_on + bulk_del + bulk_off]
+            + [("d2_on", "deck2"), ("d2_missing", "deck2")]
+            + [("x", "deck3")]
+        )
+        bulk_result = store.statuses(pairs)
+        assert bulk_result == {pair: store.status(*pair) for pair in pairs}
+        assert bulk_result[("d2_missing", "deck2")] is NoteStatus.UNKNOWN
+        assert bulk_result[("x", "deck3")] is NoteStatus.UNKNOWN
+
+    def test_connect_skips_schema_ddl_once_initialized(self, store):
+        store.add_notes("deck1", ["a"])
+
+        real_connect = sqlite3.connect
+        scripts = []
+
+        class _SpyConnection(sqlite3.Connection):
+            def executescript(self, sql):
+                scripts.append(sql)
+                return super().executescript(sql)
+
+        with patch.object(
+            note_status.sqlite3,
+            "connect",
+            side_effect=lambda *a, **kw: real_connect(*a, factory=_SpyConnection, **kw),
+        ):
+            assert store.status("a", "deck1") is NoteStatus.ON_COLLAB
+
+        assert scripts == []
+
 
 class TestRecordPull:
     DECK = {
