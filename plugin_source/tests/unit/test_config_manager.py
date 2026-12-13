@@ -1175,3 +1175,68 @@ class TestInit:
         # The settings dialog can fail; the callback must report and return
         # False, never raise into Anki's add-on manager.
         assert callback() is False
+
+
+class TestFastReadHelpers:
+    def test_get_setting_reads_stored_shipped_default_and_explicit_default(
+        self, tmp_path, monkeypatch
+    ):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        monkeypatch.setattr(
+            config_manager,
+            "_load_shipped_defaults",
+            lambda: {"settings": {"shipped_flag": True, "nested": {"a": 1}}},
+        )
+
+        # No profile active -> falls back to shipped defaults, then explicit default.
+        assert config_manager.get_setting("shipped_flag", False) is True
+        assert config_manager.get_setting("missing_key", "fallback") == "fallback"
+
+        # Mutable setting values are returned as defensive copies.
+        nested = config_manager.get_setting("nested", {})
+        nested["a"] = 999
+        assert config_manager.get_setting("nested", {}) == {"a": 1}
+
+        # Active profile overrides shipped defaults and reflects updates immediately.
+        config_manager.activate_for_tests("Medicine")
+        config_manager.write_config({"settings": {"shipped_flag": False}})
+        assert config_manager.get_setting("shipped_flag", True) is False
+
+        config_manager.set_value("settings", {"shipped_flag": True})
+        assert config_manager.get_setting("shipped_flag", False) is True
+
+        # Switching profiles reflects the new profile's settings immediately.
+        config_manager.activate_for_tests("Languages")
+        assert config_manager.get_setting("shipped_flag", False) is True
+
+    def test_get_deck_id_to_hash_maps_and_invalidates_on_mutations(self, tmp_path):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        assert config_manager.get_deck_id_to_hash() == {}
+
+        config_manager.activate_for_tests("Medicine")
+        config_manager.write_config(
+            {
+                "settings": {"deckId": 999},
+                "auth": {"deckId": 888},
+                "corrupt_entry": "not-a-dict",
+                "no_id_deck": {"timestamp": "2026-01-01"},
+                "hash_a": {"deckId": 10},
+                "hash_b": {"deckId": 20},
+            }
+        )
+        mapping = config_manager.get_deck_id_to_hash()
+        assert mapping == {10: "hash_a", 20: "hash_b"}
+
+        # Mutating the returned dict must not corrupt the internal cache.
+        mapping[99] = "injected"
+        assert 99 not in config_manager.get_deck_id_to_hash()
+
+        # Invalidates on set_value, update_values, and profile switch.
+        config_manager.set_value("hash_c", {"deckId": 30})
+        assert config_manager.get_deck_id_to_hash()[30] == "hash_c"
+
+        config_manager.update_values({"hash_d": {"deckId": 40}})
+        assert config_manager.get_deck_id_to_hash()[40] == "hash_d"
+
+        config_manager.activate_for_tests("Languages")
+        assert config_manager.get_deck_id_to_hash() == {}

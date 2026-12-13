@@ -178,25 +178,23 @@ from typing import Dict, Iterator, Optional, Tuple
 
 
 def get_hash_from_local_id(deck_id) -> Optional[str]:
-    decks = DeckManager()
-
-    for deck_hash, details in decks:
-        if details.get("deckId") == deck_id:
-            return deck_hash
+    return config_manager.get_deck_id_to_hash().get(deck_id)
 
 
 def get_deck_hash_from_did(did):
-    deck_hash = get_hash_from_local_id(did)
-    parent = mw.col.decks.parents(did)
-    if not deck_hash and parent:
-        parent_len = len(parent)
-        i = 0
-        deck_hash = get_hash_from_local_id(did)
-        while i < parent_len and not deck_hash:
-            deck_id = parent[parent_len - i - 1]["id"]
-            deck_hash = get_hash_from_local_id(deck_id)
-            i += 1
-    return deck_hash
+    deck_map = config_manager.get_deck_id_to_hash()
+    if not deck_map:
+        return None
+    deck_hash = deck_map.get(did)
+    if deck_hash is not None:
+        return deck_hash
+    parents = mw.col.decks.parents(did)
+    if parents:
+        for parent in reversed(parents):
+            deck_hash = deck_map.get(parent["id"])
+            if deck_hash is not None:
+                return deck_hash
+    return None
 
 
 def get_deck_hash_from_card(card) -> Tuple[Optional[str], Optional[str]]:

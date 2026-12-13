@@ -1139,9 +1139,10 @@ class ProtectFieldsDialog(QDialog):
     def _on_select_all_changed(self, state):
         """Handle Select All checkbox state change."""
         # Block signals to prevent recursive updates
+        checked_value = getattr(Qt.CheckState.Checked, "value", Qt.CheckState.Checked)
         for cb in self.checkboxes.values():
             cb.blockSignals(True)
-            cb.setChecked(state == Qt.CheckState.Checked.value)
+            cb.setChecked(state == checked_value)
             cb.blockSignals(False)
 
     def _update_select_all_state(self):

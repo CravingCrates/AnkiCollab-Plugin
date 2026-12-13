@@ -19,7 +19,7 @@ $env:SKIP_INIT="1"; python -m pytest tests/
 python -m pytest tests/real_anki -c tests/real_anki/pytest.ini
 ```
 
-**Current test count: 1593.** This includes `tests/test_real_anki.py` (5
+**Current test count: 1649.** This includes `tests/test_real_anki.py` (5
 per-file subprocess runners plus a discovery guard). The 43 real-Anki scenarios
 run inside those runners when a real Anki installation is importable; otherwise
 the runners skip with a clear reason. CI verifies the collected count against
@@ -111,6 +111,7 @@ Provides the autouse `mw_mock` fixture that runs before every test:
 │   ├── factories.py            # factory_boy factories for test data
 │   ├── TESTING.md              # This file
 │   ├── test_bootstrap.py       # Bootstrap integrity: broken imports fail collection loudly
+│   ├── test_compat.py          # Python 3.9-3.13 & Qt5/Qt6 shim compatibility guards
 │   ├── test_core_module_coverage.py  # Core-module inventory: no core file with zero test refs
 │   ├── test_real_anki.py       # Runner: executes tests/real_anki/* in clean subprocesses
 │   ├── real_anki/              # Real anki.Collection scenarios (own rootdir)
@@ -131,6 +132,7 @@ Provides the autouse `mw_mock` fixture that runs before every test:
 │       ├── test_api_client.py
 │       ├── test_auth_manager.py
 │       ├── test_bootstrap_strictness.py  # Meta-test: fake Anki objects reject typos
+│       ├── test_collab_status_view.py    # Browser column, search terms and review indicator
 │       ├── test_config_manager.py
 │       ├── test_consent.py
 │       ├── test_crowd_anki_adapters.py

@@ -22,6 +22,7 @@ from aqt.operations import QueryOp
 import json
 from typing import Sequence, List, Tuple, Optional
 
+from . import collab_status_view
 from . import config_manager
 from . import consent
 from . import note_status
@@ -1116,6 +1117,9 @@ def hooks_init():
     # Editor related
     gui_hooks.editor_did_init_buttons.append(init_editor_card)
     gui_hooks.editor_did_load_note.append(update_editor_note_status)
+
+    # Browser column, search terms and review badge
+    collab_status_view.register_hooks()
 
     # Browser related
     gui_hooks.deck_browser_will_show_options_menu.append(
