@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Iterator, List, Optional, Set
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from . import config_manager
 from .utils import get_logger
@@ -139,6 +139,39 @@ class CollabNoteStore:
                 "SELECT 1 FROM decks WHERE deck_hash = ?", (deck_hash,)
             ).fetchone()
         return NoteStatus.NOT_ON_COLLAB if complete else NoteStatus.UNKNOWN
+
+    def statuses(
+        self, notes: Iterable[Tuple[str, str]]
+    ) -> Dict[Tuple[str, str], NoteStatus]:
+        """The status of many ``(guid, deck_hash)`` pairs, reading each deck's
+        record once instead of once per note."""
+        pairs = set(notes)
+        deck_hashes = {deck_hash for _guid, deck_hash in pairs}
+        recorded: Dict[Tuple[str, str], bool] = {}
+        complete: Set[str] = set()
+        with closing(self._connect()) as conn:
+            for deck_hash in deck_hashes:
+                for guid, deleted in conn.execute(
+                    "SELECT guid, deleted FROM notes WHERE deck_hash = ?",
+                    (deck_hash,),
+                ):
+                    recorded[(guid, deck_hash)] = bool(deleted)
+                if conn.execute(
+                    "SELECT 1 FROM decks WHERE deck_hash = ?", (deck_hash,)
+                ).fetchone():
+                    complete.add(deck_hash)
+        result = {}
+        for guid, deck_hash in pairs:
+            deleted = recorded.get((guid, deck_hash))
+            if deleted is not None:
+                result[(guid, deck_hash)] = (
+                    NoteStatus.DELETED if deleted else NoteStatus.ON_COLLAB
+                )
+            elif deck_hash in complete:
+                result[(guid, deck_hash)] = NoteStatus.NOT_ON_COLLAB
+            else:
+                result[(guid, deck_hash)] = NoteStatus.UNKNOWN
+        return result
 
 
 def _guids_in_deck_json(deck_json: Any) -> Iterator[str]:

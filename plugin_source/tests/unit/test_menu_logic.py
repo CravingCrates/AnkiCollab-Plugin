@@ -42,6 +42,7 @@ _ALL_DEFAULTS = {
     "remember_suggest_state_between_sessions": False,
     "suggest_on_ankicollab_last_state": False,
     "error_reporting_enabled": False,
+    "show_review_status_badge": False,
     "impact_nudge_enabled": True,
     "last_impact_nudge": "",
 }

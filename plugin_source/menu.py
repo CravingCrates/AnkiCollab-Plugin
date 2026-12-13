@@ -1309,11 +1309,19 @@ def show_global_settings_dialog(parent_dialog):
         "When enabled, the add-on will remember whether the 'Suggest on AnkiCollab' checkbox in the Add Cards dialog was last checked or not, even after restarting Anki."
     )
 
+    review_badge_cb = QCheckBox("Show whether a card is on AnkiCollab during review")
+    review_badge_cb.setStyleSheet(checkbox_style)
+    review_badge_cb.setChecked(bool(settings.get("show_review_status_badge", False)))
+    review_badge_cb.setToolTip(
+        "Adds a small label to the corner of cards from your subscribed decks"
+    )
+
     global_layout.addWidget(pull_on_startup_cb)
     global_layout.addWidget(suspend_new_cards_cb)
     global_layout.addWidget(move_cards_cb)
     global_layout.addWidget(keep_empty_subdecks_cb)
     global_layout.addWidget(remember_suggest_state_cb)
+    global_layout.addWidget(review_badge_cb)
 
     # Add to group
     global_layout.addWidget(error_reporting_cb)
@@ -1486,6 +1494,7 @@ def show_global_settings_dialog(parent_dialog):
                 remember_suggest_state_cb.isChecked()
             ),
             "error_reporting_enabled": error_reporting_cb.isChecked(),
+            "show_review_status_badge": review_badge_cb.isChecked(),
             "shortcut_update_decks": (
                 update_seq.toString() if not update_seq.isEmpty() else ""
             ),
@@ -1631,6 +1640,8 @@ def store_default_config():
         "suggest_on_ankicollab_last_state": False,
         # Error reporting (Sentry)
         "error_reporting_enabled": False,
+        # Review screen: label showing whether the card is on AnkiCollab
+        "show_review_status_badge": False,
         # "My Impact": gates only the once-a-day post-sync line; the menu view is always available.
         "impact_nudge_enabled": True,
         "last_impact_nudge": "",
