@@ -34,11 +34,9 @@ source_paths = [
     "media_optimizer.py",
     "stats.py",
     "consent.py",
-    "note_status.py",
     "dialogs.py",
     "export_manager.py",
     "import_manager.py",
-    "startup_sync.py",
     "menu.py",
     "hooks.py",
     "gear_menu_setup.py",
@@ -52,33 +50,6 @@ source_paths = [
 also_copy = [
     "conftest.py",
     "pytest.ini",
-    "dist/",
 ]
-use_git_change_detection = false
-pytest_add_cli_args_test_selection = ["tests/unit", "tests/integration"]
-only_mutate = [
-    "crowd_anki/representation/deck.py",
-    "crowd_anki/representation/note.py",
-    "crowd_anki/representation/note_model.py",
-    "crowd_anki/representation/deck_initializer.py",
-    "crowd_anki/representation/note_dedup.py",
-    "crowd_anki/representation/deck_config.py",
-    "crowd_anki/representation/json_serializable.py",
-    "crowd_anki/utils/disambiguate_uuids.py",
-    "crowd_anki/utils/filesystem/name_sanitizer.py",
-    "export_manager.py",
-    "import_manager.py",
-    "config_manager.py",
-    "auth_manager.py",
-    "startup_sync.py",
-    "api_client.py",
-    "consent.py",
-    "identifier.py",
-    "utils.py",
-    "note_status.py",
-    "media_manager.py",
-    "media_optimizer.py",
-    "media_exporter.py",
-    "stats.py",
-    "sentry_integration.py",
-]
+backup = false
+runner = "python -m pytest tests/unit -x --quiet --tb=short"
