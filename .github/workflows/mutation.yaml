@@ -35,15 +35,7 @@ jobs:
       - name: Install dependencies from dist.lock
         run: |
           python -m pip install --upgrade pip
-          python -c "
-          import json
-          with open('dist.lock') as f:
-              deps = json.load(f)
-          with open('requirements-locked.txt', 'w') as f:
-              for pkg, version in deps.items():
-                  f.write(f'{pkg}=={version}\n')
-          "
-          pip install -r requirements-locked.txt
+          pip install -r dist.lock
 
       - name: Install test dependencies
         working-directory: plugin_source
