@@ -23,13 +23,18 @@ import requests
 
 import export_manager
 from export_manager import (
+    _create_deck_op,
     _on_suggest_deck_prepared,
+    _prepare_deck_for_suggestion,
     _submit_deck_op,
+    _sync_optimize_media_and_update_refs,
+    _tags_to_strip_on_export,
     start_suggest_missing_media,
     suggest_notes,
 )
-from utils import OperationAbortedError
+from utils import OperationAbortedError, get_personal_tags
 from crowd_anki.representation.deck import Deck, DeckMetadata
+from crowd_anki.representation.note import Note
 
 
 def _enter(patchers):
@@ -113,11 +118,6 @@ class _CheapNote:
 
 
 class TestSubmitDeckOpGuards:
-    def test_requires_a_collection(self, mw_mock):
-        with patch.object(export_manager, "mw", MagicMock(col=None)):
-            with pytest.raises(AssertionError):
-                _submit_deck_op(_deck(mw_mock), 1, 5, "c", [], {})
-
     def test_an_unknown_deck_hash_fails_before_any_network_call(self, mw_mock):
         with (
             _enter(_submit_env(deck_hash=None)),
@@ -130,26 +130,45 @@ class TestSubmitDeckOpGuards:
     def test_an_expired_login_with_auto_approve_is_rejected(self, mw_mock):
         with _enter(_submit_env(token=None, force=True)):
             with pytest.raises(ValueError):
-                _submit_deck_op(_deck(mw_mock), 1, 5, "c", [], {})
+                _submit_deck_op(_deck(mw_mock), 1, 5, "c", [], {}, auto_approve=True)
 
     def test_media_cannot_be_submitted_without_a_login(self, mw_mock):
         with _enter(_submit_env(token=None, force=False)):
             with pytest.raises(ValueError):
                 _submit_deck_op(_deck(mw_mock), 1, 5, "c", [{"filename": "a.mp3"}], {})
 
+    def test_auto_approve_keeps_the_chosen_rationale_and_details(self, mw_mock):
+        deck = _deck(mw_mock)
+        resp = _resp(status=200)
+        with (
+            _enter(_submit_env(token="tok")),
+            patch("api_client.api_client.post_gzip", return_value=resp) as mock_post,
+        ):
+            _submit_deck_op(deck, 1, 5, "commit", [], {}, auto_approve=True)
+        payload = mock_post.call_args.args[1]
+        assert payload["force_overwrite"] is True
+        assert payload["rationale"] == 5
+        assert payload["commit_text"] == "commit"
+
+    def test_the_stored_setting_alone_does_not_auto_approve(self, mw_mock):
+        deck = _deck(mw_mock)
+        resp = _resp(status=200)
+        with (
+            _enter(_submit_env(token="tok", force=True)),
+            patch("api_client.api_client.post_gzip", return_value=resp) as mock_post,
+        ):
+            _submit_deck_op(deck, 1, 5, "commit", [], {}, auto_approve=False)
+        assert mock_post.call_args.args[1]["force_overwrite"] is False
+
     def test_a_missing_rationale_is_rejected(self, mw_mock):
         with _enter(_submit_env()):
             with pytest.raises(ValueError):
                 _submit_deck_op(_deck(mw_mock), 1, None, "c", [], {})
 
-    def test_a_maintainer_overwrite_does_not_need_a_rationale(self, mw_mock):
-        with (
-            _enter(_submit_env(token="tok", force=True)),
-            patch("api_client.api_client.post_gzip", return_value=_resp()) as post,
-        ):
-            _submit_deck_op(_deck(mw_mock), 1, None, "c", [], {})
-
-        assert post.call_args.args[1]["rationale"] == 10
+    def test_auto_approve_still_needs_a_rationale(self, mw_mock):
+        with _enter(_submit_env(token="tok")):
+            with pytest.raises(ValueError):
+                _submit_deck_op(_deck(mw_mock), 1, None, "c", [], {}, auto_approve=True)
 
 
 class TestSubmitDeckOpRequest:
@@ -188,6 +207,18 @@ class TestSubmitDeckOpRequest:
         ):
             _submit_deck_op(_deck(mw_mock), 1, 5, "c", [], {})
         deck_initializer.remove_tags_from_notes.assert_not_called()
+
+    def test_none_auto_approve_and_commit_text_are_coerced(self, mw_mock):
+        with (
+            _enter(_submit_env()),
+            patch("api_client.api_client.post_gzip", return_value=_resp()) as post,
+        ):
+            _submit_deck_op(
+                _deck(mw_mock), 1, 5, None, [], {}, auto_approve=None  # type: ignore[arg-type]
+            )
+        payload = post.call_args.args[1]
+        assert payload["force_overwrite"] is False
+        assert payload["commit_text"] == ""
 
     def test_every_lookup_is_scoped_to_the_deck_hash_and_id(self, mw_mock):
         deck = _deck(mw_mock)
@@ -496,7 +527,7 @@ class TestSuggestNotesPreparation:
         _query_op, timer, prepared, editor = self._run(mw_mock, invoke_success=True)
 
         assert timer.singleShot.call_args.args[0] == 0
-        prepared.assert_called_once_with("prepare-result", 7, "hash", 5, editor)
+        prepared.assert_called_once_with("prepare-result", 7, "hash", 5, editor, None)
 
     def test_a_connection_error_is_reported(self, mw_mock):
         query_op, _timer, _prepared, _editor = self._run(mw_mock)
@@ -603,7 +634,7 @@ class TestOnSuggestDeckPrepared:
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", False)),
-            patch("export_manager.get_commit_info", return_value=(None, "text")),
+            patch("export_manager.get_commit_info", return_value=(None, None, False)),
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager.aqt.utils.tooltip") as tooltip,
         ):
@@ -619,7 +650,7 @@ class TestOnSuggestDeckPrepared:
                 "export_manager.get_maintainer_data", return_value=("tok", False)
             ) as maintainer,
             patch(
-                "export_manager.get_commit_info", return_value=(7, "my reason")
+                "export_manager.get_commit_info", return_value=(7, "my reason", False)
             ) as commit_info,
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._on_suggest_media_optimized") as optimized,
@@ -629,42 +660,69 @@ class TestOnSuggestDeckPrepared:
 
         assert maintainer.call_args.args == ("hash",)
         assert commit_info.call_args.args[0] == 5
-        optimized.assert_called_once_with("opt", "deck", ["m"], 7, 7, "my reason", "ED")
+        optimized.assert_called_once_with(
+            "opt", "deck", ["m"], 7, 7, "my reason", "ED", False
+        )
 
         op_obj = query_op.return_value
         op_obj.with_progress.assert_called_once()
         op_obj.run_in_background.assert_called_once()
 
-    def test_a_new_card_skips_the_dialog_and_the_progress_bar(self, mw_mock):
+    def test_a_new_card_opens_the_dialog_without_a_progress_bar(self, mw_mock):
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", False)),
-            patch("export_manager.get_commit_info") as commit_info,
+            patch(
+                "export_manager.get_commit_info", return_value=(6, "", False)
+            ) as commit_info,
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._on_suggest_media_optimized") as optimized,
         ):
             _on_suggest_deck_prepared(("deck", []), 7, "hash", 6, None)
             query_op.call_args.kwargs["success"]("opt")
 
-        commit_info.assert_not_called()
-        optimized.assert_called_once_with("opt", "deck", [], 7, 6, "", None)
+        assert commit_info.call_args.args[0] == 6
+        optimized.assert_called_once_with("opt", "deck", [], 7, 6, "", None, False)
         op_obj = query_op.return_value
         op_obj.with_progress.assert_not_called()
         op_obj.run_in_background.assert_called_once()
 
-    def test_a_maintainer_overwrite_forces_the_other_rationale(self, mw_mock):
+    def test_the_decks_setting_only_pre_fills_the_checkbox(self, mw_mock):
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", True)),
-            patch("export_manager.get_commit_info") as commit_info,
+            patch(
+                "export_manager.get_commit_info", return_value=(5, "why", False)
+            ) as commit_info,
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._on_suggest_media_optimized") as optimized,
         ):
             _on_suggest_deck_prepared(("deck", []), 7, "hash", 5, None)
             query_op.call_args.kwargs["success"]("opt")
 
-        commit_info.assert_not_called()
-        optimized.assert_called_once_with("opt", "deck", [], 7, 10, "", None)
+        assert commit_info.call_args.kwargs["auto_approve"] is True
+        optimized.assert_called_once_with("opt", "deck", [], 7, 5, "why", None, False)
+
+    def test_ticking_the_checkbox_auto_approves_this_suggestion(self, mw_mock):
+        with (
+            patch("export_manager.is_collection_available", return_value=True),
+            patch("export_manager.get_maintainer_data", return_value=("tok", False)),
+            patch("export_manager.get_commit_info", return_value=(5, "why", True)),
+            patch("export_manager.QueryOp") as query_op,
+            patch("export_manager._on_suggest_media_optimized") as optimized,
+        ):
+            _on_suggest_deck_prepared(("deck", []), 7, "hash", 5, None)
+            query_op.call_args.kwargs["success"]("opt")
+
+        optimized.assert_called_once_with("opt", "deck", [], 7, 5, "why", None, True)
+
+    def test_prepare_deck_aborts_when_collection_closed(self, mw_mock, monkeypatch):
+        no_col = MagicMock(col=None)
+        monkeypatch.setattr("utils.mw", no_col)
+        with patch("export_manager.deck_initializer.from_collection") as mock_from:
+            with pytest.raises(export_manager.OperationAbortedError):
+                export_manager._prepare_deck_for_suggestion(1, [1], "hash")
+        mock_from.assert_not_called()
 
     def test_a_connection_error_is_reported(self, mw_mock):
         with (
@@ -697,7 +755,9 @@ class TestOnSuggestDeckPrepared:
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", False)),
-            patch("export_manager.get_commit_info", return_value=(5, "rationale")),
+            patch(
+                "export_manager.get_commit_info", return_value=(5, "rationale", False)
+            ),
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._sync_optimize_media_and_update_refs") as optimize,
         ):
@@ -800,3 +860,325 @@ class TestStartSuggestMissingMedia:
             show_info.assert_called_once()
             assert "No missing media files to upload." in show_info.call_args[0][0]
             query_op.assert_not_called()
+
+    def test_early_guards_and_error_paths_for_missing_media(self, mw_mock):
+        from api_client import ApiConnectionError
+
+        # Empty missing files
+        with (
+            patch("export_manager.aqt.utils.showInfo") as show_info,
+            patch("export_manager.get_did_from_hash") as get_did,
+        ):
+            start_suggest_missing_media(("dh", []))
+        show_info.assert_called_once()
+        get_did.assert_not_called()
+
+        # Unknown deck id
+        with (
+            patch("export_manager.get_did_from_hash", return_value=None),
+            patch("export_manager.aqt.utils.showWarning") as show_warn,
+        ):
+            start_suggest_missing_media(("dh", ["a.png"]))
+        show_warn.assert_called_once()
+
+        # Filtered / dynamic deck
+        mw_mock.col.decks.get.return_value = {"id": 9, "dyn": True}
+        with (
+            patch("export_manager.get_did_from_hash", return_value=9),
+            patch("export_manager.deck_initializer.from_collection") as from_col,
+        ):
+            start_suggest_missing_media(("dh", ["a.png"]))
+        from_col.assert_not_called()
+
+        # ApiConnectionError -> showWarning, not show_exception
+        mw_mock.col.decks.get.return_value = {"id": 9, "dyn": False}
+        mw_mock.col.decks.name.return_value = "Parent::Leaf"
+        with (
+            patch("export_manager.get_did_from_hash", return_value=9),
+            patch(
+                "export_manager.deck_initializer.from_collection",
+                side_effect=ApiConnectionError("offline"),
+            ),
+            patch("export_manager.aqt.utils.showWarning") as show_warn,
+            patch("export_manager.show_exception") as show_exc,
+        ):
+            start_suggest_missing_media(("dh", ["a.png"]))
+        show_warn.assert_called_once()
+        show_exc.assert_not_called()
+
+        # Unexpected exception -> show_exception
+        with (
+            patch("export_manager.get_did_from_hash", return_value=9),
+            patch(
+                "export_manager.deck_initializer.from_collection",
+                side_effect=RuntimeError("boom"),
+            ),
+            patch("export_manager.show_exception") as show_exc,
+        ):
+            start_suggest_missing_media(("dh", ["a.png"]))
+        show_exc.assert_called_once()
+
+        # Nested deck name trimmed to leaf before background QueryOp
+        deck_repr = MagicMock()
+        deck_repr.anki_dict = {}
+        deck_repr.get_media_file_note_map.return_value = [("a.png", "g1")]
+        deck_repr.get_notetype_media_file_map.return_value = []
+        with (
+            patch("export_manager.get_did_from_hash", return_value=9),
+            patch("export_manager.disambiguate_note_model_uuids"),
+            patch(
+                "export_manager.deck_initializer.from_collection",
+                return_value=deck_repr,
+            ),
+            patch("export_manager.deck_initializer.trim_empty_children"),
+            patch("export_manager.QueryOp"),
+        ):
+            start_suggest_missing_media(("dh", ["a.png"]))
+        assert deck_repr.anki_dict["name"] == "Leaf"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Protect-tag preservation on upload
+# ──────────────────────────────────────────────────────────────────────
+
+
+class _SerializableAnkiNote:
+    def __init__(self, guid, fields, tags):
+        self.id = 1
+        self.guid = guid
+        self.fields = list(fields)
+        self.tags = list(tags)
+
+
+def _deck_with_note(mw_mock, tags):
+    deck = _deck(mw_mock)
+    note = Note(
+        anki_note=_SerializableAnkiNote(
+            guid="note-guid-1",
+            fields=["Front value", "Back value"],
+            tags=tags,
+        )
+    )
+    note.note_model_uuid = "model-uuid-1"
+    deck.notes = [note]
+    return deck
+
+
+class TestProtectTagsPreservedOnUpload:
+    def test_tags_to_strip_on_export_excludes_protect_prefix(self):
+        tags = [
+            "leech",
+            "marked",
+            "AnkiCollab_Personal",
+            "AnkiCollab_Protect",
+            "ankicollab_protect",
+            "AnkiCollab_Protect::Front",
+            "AnkiCollab_Protect_Extra",
+            "custom_tag",
+        ]
+        assert _tags_to_strip_on_export(tags) == [
+            "leech",
+            "marked",
+            "AnkiCollab_Personal",
+            "AnkiCollab_Protect_Extra",
+            "custom_tag",
+        ]
+
+    @pytest.mark.parametrize(
+        "protect_tag",
+        [
+            "AnkiCollab_Protect::Front",
+            "AnkiCollab_Protect::All",
+            "AnkiCollab_Protect::Tags",
+        ],
+    )
+    def test_submit_deck_op_keeps_protect_tags_and_strips_personal_tags(
+        self, mw_mock, protect_tag
+    ):
+        import json
+
+        mw_mock.col.decks.name.return_value = "Parent"
+        deck = _deck_with_note(
+            mw_mock,
+            tags=["topic", "leech", "AnkiCollab_Personal::Mine", protect_tag],
+        )
+        with (
+            patch("export_manager.get_deck_hash_from_did", return_value="h1"),
+            patch(
+                "export_manager.get_personal_tags",
+                side_effect=lambda h: get_personal_tags(h),
+            ),
+            patch("export_manager.config_manager.get_stored_config", return_value={}),
+            patch("export_manager.get_local_deck_from_hash", return_value="Parent"),
+            patch("export_manager.get_maintainer_data", return_value=("tok", False)),
+            patch("api_client.api_client.post_gzip", return_value=_resp()) as post,
+        ):
+            _submit_deck_op(deck, 1, 5, "commit", [], {})
+
+        payload = post.call_args.args[1]
+        sent_tags = json.loads(payload["deck"])["notes"][0]["tags"]
+        assert protect_tag in sent_tags
+        assert "topic" in sent_tags
+        assert "leech" not in sent_tags
+        assert "AnkiCollab_Personal::Mine" not in sent_tags
+
+    def test_create_deck_op_keeps_protect_tags_and_strips_personal_tags(self, mw_mock):
+        import json
+
+        deck = _deck_with_note(
+            mw_mock,
+            tags=[
+                "topic",
+                "leech",
+                "AnkiCollab_Personal::Mine",
+                "AnkiCollab_Protect::Front",
+            ],
+        )
+        with (
+            patch(
+                "export_manager.get_personal_tags",
+                side_effect=lambda h: get_personal_tags(h),
+            ),
+            patch("export_manager.config_manager.get_stored_config", return_value={}),
+            patch(
+                "api_client.api_client.post_gzip",
+                return_value=_resp(json_payload={"status": 0}),
+            ) as post,
+        ):
+            _create_deck_op(deck)
+
+        payload = post.call_args.args[1]
+        sent_tags = json.loads(payload["deck"])["notes"][0]["tags"]
+        assert "AnkiCollab_Protect::Front" in sent_tags
+        assert "topic" in sent_tags
+        assert "leech" not in sent_tags
+        assert "AnkiCollab_Personal::Mine" not in sent_tags
+
+    def test_protected_field_media_skips_optimization_and_upload(self, mw_mock):
+        from crowd_anki.representation.note_model import NoteModel
+        from tests.conftest import make_notetype
+
+        nt = make_notetype(
+            name="Basic",
+            fields=["Front", "MaintainerProtected", "UserProtected"],
+            model_uuid="model-uuid-1",
+            model_id=10,
+        )
+        deck = _deck(mw_mock)
+        deck.metadata = DeckMetadata(
+            models={"model-uuid-1": NoteModel(nt)}, deck_configs={}
+        )
+        anki_note = _SerializableAnkiNote(
+            guid="note-guid-1",
+            fields=["plain text", '<img src="secret1.png">', '<img src="secret2.png">'],
+            tags=["AnkiCollab_Protect::UserProtected"],
+        )
+        anki_note.mid = 10
+        note = Note(anki_note=anki_note)
+        note.note_model_uuid = "model-uuid-1"
+        deck.notes = [note]
+
+        mw_mock.col.decks.name.return_value = "Parent"
+        mw_mock.col.media.files_in_str.side_effect = lambda mid, field: (
+            ["secret1.png"]
+            if "secret1.png" in field
+            else (["secret2.png"] if "secret2.png" in field else [])
+        )
+
+        response = _resp(
+            json_payload=[
+                {
+                    "guid": "model-uuid-1",
+                    "name": "Basic",
+                    "fields": [{"name": "MaintainerProtected"}],
+                }
+            ]
+        )
+
+        with (
+            patch("export_manager.disambiguate_note_model_uuids"),
+            patch("export_manager.deck_initializer.from_collection", return_value=deck),
+            patch("export_manager.deck_initializer.trim_empty_children"),
+            patch("export_manager.NoteSorter"),
+            patch("api_client.api_client.get", return_value=response),
+            patch("export_manager.main.media_manager.optimize_media_for_upload") as opt,
+        ):
+            _prepared_deck, media_files = _prepare_deck_for_suggestion(
+                did=1, nids=[1], deckHash="h1"
+            )
+            assert media_files == []
+
+            filename_mapping, files_info, file_paths = (
+                _sync_optimize_media_and_update_refs(media_files)
+            )
+            assert filename_mapping == {}
+            assert files_info == []
+            assert file_paths == {}
+            opt.assert_not_called()
+
+    def test_create_deck_op_status_1_records_pull_in_note_status_store(self):
+        deck = MagicMock()
+        deck.get_media_file_note_map.return_value = []
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"status": 1, "message": "h-new"}
+        store = MagicMock()
+
+        with (
+            patch("export_manager.deck_initializer.remove_tags_from_notes"),
+            patch("export_manager.json.dumps", return_value="{}"),
+            patch("api_client.api_client.post_gzip", return_value=resp),
+            patch(
+                "export_manager.note_status.CollabNoteStore.for_current_profile",
+                return_value=store,
+            ),
+            patch("export_manager.note_status.record_pull") as record_pull,
+        ):
+            res = _create_deck_op(deck)
+
+        assert res["status"] == 1
+        record_pull.assert_called_once_with(store, "h-new", deck, [], full_deck=True)
+
+    def test_create_deck_op_handles_413_and_network_and_unexpected_errors(self):
+        deck = MagicMock()
+        deck.get_media_file_note_map.return_value = []
+        resp_413 = MagicMock(status_code=413, text="Payload Too Large")
+        http_413 = requests.HTTPError("413", response=resp_413)
+        resp_413.raise_for_status.side_effect = http_413
+
+        with (
+            patch("export_manager.deck_initializer.remove_tags_from_notes"),
+            patch("export_manager.json.dumps", return_value="{}"),
+        ):
+            with patch("api_client.api_client.post_gzip", return_value=resp_413):
+                with pytest.raises(RuntimeError, match="too large"):
+                    _create_deck_op(deck)
+
+            with patch(
+                "api_client.api_client.post_gzip",
+                side_effect=requests.RequestException("network fail"),
+            ):
+                with pytest.raises(RuntimeError, match="Deck creation failed"):
+                    _create_deck_op(deck)
+
+            with patch(
+                "api_client.api_client.post_gzip",
+                side_effect=ValueError("boom"),
+            ):
+                with pytest.raises(RuntimeError, match="unexpected error"):
+                    _create_deck_op(deck)
+
+    def test_create_deck_op_refreshes_notes_and_tolerates_refresh_error(self):
+        deck = MagicMock()
+        deck.refresh_notes.side_effect = RuntimeError("stale cache")
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"status": 0, "message": "ok"}
+
+        with (
+            patch("export_manager.deck_initializer.remove_tags_from_notes"),
+            patch("export_manager.json.dumps", return_value="{}"),
+            patch("api_client.api_client.post_gzip", return_value=resp),
+        ):
+            res = _create_deck_op(deck, media_files_refresh=[("a.png", "g1")])
+
+        deck.refresh_notes.assert_called_once_with([("a.png", "g1")])
+        assert res == {"status": 0, "message": "ok"}

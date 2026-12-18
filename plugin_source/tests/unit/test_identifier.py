@@ -12,7 +12,7 @@ class TestGetUserHash:
         mock_am.get_token.return_value = "valid_token"
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.json.return_value = "user_hash_abc"
+        mock_resp.json.return_value = "  user_hash_abc  "
         mock_api.post_empty.return_value = mock_resp
 
         from identifier import get_user_hash
@@ -21,12 +21,15 @@ class TestGetUserHash:
         assert result == "user_hash_abc"
         mock_api.post_empty.assert_called_once_with("/GetUserHashFromToken")
 
+    @pytest.mark.parametrize("token", ["", None])
+    @patch("identifier.api_client")
     @patch("identifier.auth_manager")
-    def test_returns_none_without_token(self, mock_am):
-        mock_am.get_token.return_value = ""
+    def test_returns_none_without_token(self, mock_am, mock_api, token):
+        mock_am.get_token.return_value = token
         from identifier import get_user_hash
 
         assert get_user_hash() is None
+        mock_api.post_empty.assert_not_called()
 
     @patch("identifier.api_client")
     @patch("identifier.auth_manager")
@@ -65,12 +68,15 @@ class TestSubscribeToDeck:
             "/AddSubscription", {"deck_hash": "deck_hash_123"}, timeout=5
         )
 
+    @pytest.mark.parametrize("token", ["", None])
+    @patch("identifier.api_client")
     @patch("identifier.auth_manager")
-    def test_subscribe_no_user_hash(self, mock_am):
-        mock_am.get_token.return_value = ""
+    def test_subscribe_without_token(self, mock_am, mock_api, token):
+        mock_am.get_token.return_value = token
         from identifier import subscribe_to_deck
 
         assert subscribe_to_deck("deck") is False
+        mock_api.post_json.assert_not_called()
 
     @patch("identifier.api_client")
     @patch("identifier.auth_manager")
@@ -100,9 +106,21 @@ class TestUnsubscribeFromDeck:
             "/RemoveSubscription", {"deck_hash": "deck_hash_123"}, timeout=5
         )
 
+    @pytest.mark.parametrize("token", ["", None])
+    @patch("identifier.api_client")
     @patch("identifier.auth_manager")
-    def test_unsubscribe_no_user_hash(self, mock_am):
-        mock_am.get_token.return_value = ""
+    def test_unsubscribe_without_token(self, mock_am, mock_api, token):
+        mock_am.get_token.return_value = token
+        from identifier import unsubscribe_from_deck
+
+        assert unsubscribe_from_deck("deck") is False
+        mock_api.post_json.assert_not_called()
+
+    @patch("identifier.api_client")
+    @patch("identifier.auth_manager")
+    def test_unsubscribe_server_error_returns_false(self, mock_am, mock_api):
+        mock_am.get_token.return_value = "valid_token"
+        mock_api.post_json.return_value = MagicMock(status_code=500)
         from identifier import unsubscribe_from_deck
 
         assert unsubscribe_from_deck("deck") is False
@@ -147,31 +165,3 @@ class TestGetUserHashEdgeCases:
         from identifier import get_user_hash
 
         assert get_user_hash() is None
-
-    @patch("identifier.auth_manager")
-    def test_returns_none_with_none_token(self, mock_am):
-        """get_user_hash returns None when token is None (not just empty)."""
-        mock_am.get_token.return_value = None
-        from identifier import get_user_hash
-
-        assert get_user_hash() is None
-
-
-class TestSubscribeEdgeCases:
-    @patch("identifier.api_client")
-    @patch("identifier.auth_manager")
-    def test_subscribe_with_none_token(self, mock_am, mock_api):
-        mock_am.get_token.return_value = None
-        from identifier import subscribe_to_deck
-
-        assert subscribe_to_deck("deck") is False
-        mock_api.post_json.assert_not_called()
-
-    @patch("identifier.api_client")
-    @patch("identifier.auth_manager")
-    def test_unsubscribe_with_none_token(self, mock_am, mock_api):
-        mock_am.get_token.return_value = None
-        from identifier import unsubscribe_from_deck
-
-        assert unsubscribe_from_deck("deck") is False
-        mock_api.post_json.assert_not_called()

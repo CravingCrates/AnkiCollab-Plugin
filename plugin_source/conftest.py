@@ -56,6 +56,8 @@ _FAKE_MODULES = [
     "anki.utils",
     "anki.sound",
     "sentry_sdk",
+    "sentry_sdk.integrations",
+    "sentry_sdk.integrations.logging",
 ]
 
 for _mod_name in _FAKE_MODULES:
@@ -541,6 +543,7 @@ _ADDON_MODULES_ORDERED = [
     "identifier",
     "consent",
     "note_status",
+    "collab_status_view",
     "thread",
     "media_exporter",
     "media_export",
@@ -597,6 +600,7 @@ _ADDON_MODULES_ORDERED = [
     "export_manager",
     "impact",
     "import_manager",
+    "startup_sync",
     "menu",
     "hooks",
     "gear_menu_setup",
@@ -637,6 +641,7 @@ collect_ignore_glob = [
     "dialogs.py",
     "export_manager.py",
     "import_manager.py",
+    "startup_sync.py",
     "media_manager.py",
     "auth_manager.py",
     "identifier.py",
@@ -652,6 +657,7 @@ collect_ignore_glob = [
     "media_progress_indicator.py",
     "gear_menu_setup.py",
     "notifications_center.py",
+    "collab_status_view.py",
     "crowd_anki/*",
     "ui/*",
     "__pycache__/*",

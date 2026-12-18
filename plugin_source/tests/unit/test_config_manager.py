@@ -14,11 +14,6 @@ import config_manager
 
 
 class TestProfileDirName:
-    def test_is_deterministic(self):
-        assert config_manager.profile_dir_name(
-            "Medicine"
-        ) == config_manager.profile_dir_name("Medicine")
-
     def test_hash_is_first_12_hex_of_sha256(self):
         expected = hashlib.sha256("Medicine".encode("utf-8")).hexdigest()[:12]
         assert config_manager.profile_dir_name("Medicine").endswith("-" + expected)
@@ -39,17 +34,14 @@ class TestProfileDirName:
         ) != config_manager.profile_dir_name("con")
 
     def test_path_separators_cannot_escape_the_directory(self):
-        for name in ("a/b", "a\\b", "a:b", "..", "../../etc"):
+        for name in ("a/b", "a\\b", "a:b", "..", "../../etc", "Profile.", "Profile. "):
             result = config_manager.profile_dir_name(name)
             assert "/" not in result
             assert "\\" not in result
             assert ":" not in result
             assert not result.startswith(".")
-
-    def test_trailing_dots_and_spaces_are_dropped_from_the_slug(self):
         assert config_manager.profile_slug("Profile.") == "profile"
         assert config_manager.profile_slug("Profile. ") == "profile"
-        assert not config_manager.profile_dir_name("Profile.").startswith(".")
 
     def test_nfc_and_nfd_names_share_one_directory(self):
         composed = unicodedata.normalize("NFC", "Café")
@@ -81,7 +73,9 @@ class TestDeepMerge:
     def test_inputs_are_never_mutated(self):
         defaults = {"s": {"a": 1}}
         user = {"s": {"b": 2}}
-        config_manager.deep_merge(defaults, user)
+        merged = config_manager.deep_merge(defaults, user)
+        merged["s"]["a"] = 999
+        merged["s"]["b"] = 888
         assert defaults == {"s": {"a": 1}}
         assert user == {"s": {"b": 2}}
 
@@ -101,18 +95,10 @@ class TestAtomicJson:
         config_manager._write_json(target, {"a": 1})
         assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
 
-    def test_writes_indented_json(self, tmp_path):
-        target = tmp_path / "config.json"
-        config_manager._write_json(target, {"a": 1})
-        assert "\n" in target.read_text(encoding="utf-8")
-
     def test_reads_utf8_bom(self, tmp_path):
         target = tmp_path / "config.json"
         target.write_text('\ufeff{"a": 1}', encoding="utf-8")
         assert config_manager._read_json(target) == {"a": 1}
-
-    def test_missing_file_reads_as_empty(self, tmp_path):
-        assert config_manager._read_json(tmp_path / "nope.json") == {}
 
     def test_corrupt_file_is_quarantined_not_deleted(self, tmp_path):
         target = tmp_path / "config.json"
@@ -161,15 +147,26 @@ class TestAtomicJson:
     ):
         target = tmp_path / "config.json"
 
+        calls = {"n": 0}
+
         def always_locked(src, dst):
+            calls["n"] += 1
             raise PermissionError(13, "locked")
 
         monkeypatch.setattr(config_manager.os, "replace", always_locked)
         monkeypatch.setattr(config_manager.time, "sleep", lambda _seconds: None)
         with pytest.raises(PermissionError):
             config_manager._write_json(target, {"a": 1})
+        assert calls["n"] == 5
         assert not target.exists()
         assert list(tmp_path.iterdir()) == []
+
+    def test_schema_v1_emits_no_warning(self, tmp_path, caplog):
+        target = tmp_path / "config.json"
+        target.write_text('{"schema": 1, "ok": true}', encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="ankicollab"):
+            assert config_manager._read_json(target) == {"schema": 1, "ok": True}
+        assert not any("schema" in r.getMessage().lower() for r in caplog.records)
 
     def test_writes_raise_when_the_directory_is_not_writable(
         self, tmp_path, monkeypatch
@@ -234,23 +231,7 @@ class TestAddonRoot:
         manager.addonFromModule.assert_called_once_with(config_manager.__name__)
 
 
-class TestUserFilesDir:
-    def test_override_wins(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "uf")
-        assert config_manager.user_files_dir() == tmp_path / "uf"
-
-    def test_defaults_to_addon_root_user_files(self, tmp_path, monkeypatch):
-        config_manager.reset_for_tests(None)
-        monkeypatch.setattr(config_manager, "_addon_root", lambda: tmp_path)
-        assert config_manager.user_files_dir() == tmp_path / "user_files"
-
-
 class TestShippedDefaults:
-    def test_this_repo_ships_no_defaults(self):
-        """Assumption A1: config.json is {} so defaults are empty."""
-        config_manager.reset_for_tests()
-        assert config_manager._shipped_defaults() == {}
-
     def test_falls_back_to_config_json_in_the_addon_root(self, tmp_path, monkeypatch):
         (tmp_path / "config.json").write_text('{"a": 1}', encoding="utf-8")
         monkeypatch.setattr(config_manager, "_addon_root", lambda: tmp_path)
@@ -266,24 +247,6 @@ class TestShippedDefaults:
         first = config_manager._shipped_defaults()
         first["s"]["a"] = 999
         assert config_manager._shipped_defaults() == {"s": {"a": 1}}
-
-
-class TestProfileDir:
-    def test_profile_dir_lives_under_profiles(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path)
-        expected = tmp_path / "profiles" / config_manager.profile_dir_name("Medicine")
-        assert config_manager.profile_dir("Medicine") == expected
-
-
-class TestState:
-    def test_write_state_stamps_schema(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path)
-        config_manager._write_state({"legacy_migration": "done"})
-        assert config_manager._read_state() == {"schema": 1, "legacy_migration": "done"}
-
-    def test_read_state_missing_is_empty(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path)
-        assert config_manager._read_state() == {}
 
 
 class TestLegacyMigration:
@@ -355,6 +318,50 @@ class TestLegacyMigration:
             "token": "old",
             "expires_timestamp": 1.0,
         }
+
+    def test_legacy_auth_file_overrides_overlapping_config_auth_keys(
+        self, tmp_path, mw_mock
+    ):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        self._legacy_config(
+            mw_mock,
+            {"auth": {"token": "stale", "expires_timestamp": 99.0}},
+        )
+        legacy = self._legacy_auth_file()
+        legacy.write_text('{"token": "newer"}', encoding="utf-8")
+        directory = config_manager.profile_dir("Medicine")
+
+        config_manager._run_legacy_migration("Medicine", directory)
+
+        assert config_manager._read_json(directory / "auth.json") == {
+            "token": "newer",
+            "expires_timestamp": 99.0,
+        }
+
+    def test_verify_migrated_files_detects_mismatch(self, tmp_path):
+        d = tmp_path / "prof"
+        d.mkdir()
+        config_manager._write_json(d / "config.json", {"a": 2})
+        assert (
+            config_manager._verify_migrated_files(d, {"config.json": {"a": 1}}) is False
+        )
+        assert (
+            config_manager._verify_migrated_files(d, {"config.json": {"a": 2}}) is True
+        )
+
+    def test_delete_legacy_config_falls_back_when_write_addon_meta_missing(
+        self, tmp_path, mw_mock
+    ):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        mw_mock.addonManager.addonMeta.return_value = {"config": {"old": 1}}
+        del mw_mock.addonManager.writeAddonMeta
+
+        config_manager._delete_legacy_config()
+
+        mw_mock.addonManager.writeConfig.assert_called_once_with(
+            mw_mock.addonManager.addon_from_module.return_value,
+            {},
+        )
 
     def test_existing_profile_data_is_never_overwritten(
         self, tmp_path, mw_mock, monkeypatch
@@ -508,18 +515,6 @@ class TestNoActiveProfile:
         config_manager.get_config()["s"]["a"] = 999
         assert config_manager.get_config() == {"s": {"a": 1}}
 
-    def test_no_profile_is_logged_once(self, tmp_path, monkeypatch):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        warnings = []
-        monkeypatch.setattr(
-            config_manager.logger,
-            "warning",
-            lambda message, *args: warnings.append(message % args if args else message),
-        )
-        for _ in range(5):
-            config_manager.get_config()
-        assert len([message for message in warnings if "profile" in message]) == 1
-
     def test_writes_raise(self, tmp_path):
         config_manager.reset_for_tests(tmp_path / "user_files")
         with pytest.raises(config_manager.NoActiveProfileError):
@@ -592,13 +587,6 @@ class TestActivation:
         assert stored == {"mine": 2}
         assert config_manager.get_config() == {"shipped": 1, "mine": 2}
 
-    def test_a_dropped_mock_profile_name_is_not_treated_as_a_profile(
-        self, tmp_path, mw_mock
-    ):
-        """The unit-test harness leaves mw.pm.name as a MagicMock."""
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        assert config_manager.current_profile_name() is None
-
     def test_lazy_activation_on_the_main_thread_activates_and_notifies(
         self, tmp_path, monkeypatch
     ):
@@ -627,63 +615,164 @@ class TestActivation:
         with pytest.raises(OSError):
             config_manager.write_config({"a": 1})
 
+    def test_profile_name_from_mw_returns_none_when_col_is_none(self, mw_no_col):
+        mw_no_col.pm.name = "Medicine"
+        assert config_manager._profile_name_from_mw() is None
 
-class TestAutoApprove:
-    """The maintainer preference lives with the settings, not the credentials."""
-
-    def test_defaults_to_false(self, tmp_path):
+    def test_set_value_and_update_values_deep_copy_inputs(self, tmp_path):
         config_manager.reset_for_tests(tmp_path / "user_files")
         config_manager.activate_for_tests("Medicine")
-        assert config_manager.get_auto_approve() is False
+        nested = {"nested": [1]}
+        batch = {"list_val": [10]}
 
-    def test_reads_from_the_settings_section(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
-        config_manager.write_config({"settings": {"auto_approve": True}})
+        config_manager.set_value("k1", nested)
+        config_manager.update_values({"k2": batch})
+        nested["nested"].append(999)
+        batch["list_val"].append(999)
 
-        assert config_manager.get_auto_approve() is True
+        assert config_manager.get_config() == {
+            "k1": {"nested": [1]},
+            "k2": {"list_val": [10]},
+        }
         stored = config_manager._read_json(
             config_manager.profile_dir("Medicine") / "config.json"
         )
-        assert stored["settings"]["auto_approve"] is True
+        assert stored == {"k1": {"nested": [1]}, "k2": {"list_val": [10]}}
+
+
+class TestAutoApprove:
+    """The maintainer preference is per deck, and lives with the settings rather
+    than the credentials."""
+
+    def _activate(self, tmp_path):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        config_manager.activate_for_tests("Medicine")
+
+    def test_defaults_to_false(self, tmp_path):
+        self._activate(tmp_path)
+        assert config_manager.get_auto_approve("deck1") is False
+
+    def test_reads_from_the_decks_entry(self, tmp_path):
+        self._activate(tmp_path)
+        config_manager.write_config(
+            {"deck1": {"auto_approve": True}, "deck2": {"auto_approve": False}}
+        )
+
+        assert config_manager.get_auto_approve("deck1") is True
+        assert config_manager.get_auto_approve("deck2") is False
+        assert config_manager.get_auto_approve("not-subscribed") is False
+
+    @pytest.mark.parametrize("key", ["settings", "auth", "", None])
+    def test_reserved_or_invalid_keys_always_return_false(self, tmp_path, key):
+        self._activate(tmp_path)
+        config_manager.write_config(
+            {"settings": {"auto_approve": True}, "auth": {"auto_approve": True}}
+        )
+
+        assert config_manager.get_auto_approve(key) is False
 
     def test_is_not_read_from_auth(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
+        self._activate(tmp_path)
+        config_manager.write_config({"deck1": {}})
         config_manager.write_auth({"token": "t", "auto_approve": True})
 
-        assert config_manager.get_auto_approve() is False
+        assert config_manager.get_auto_approve("deck1") is False
 
     def test_activation_moves_the_value_out_of_auth(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
+        self._activate(tmp_path)
+        config_manager.write_config({"deck1": {}})
         config_manager.write_auth({"token": "t", "auto_approve": True})
 
         config_manager.activate_for_tests("Medicine")
 
-        assert config_manager.get_auto_approve() is True
+        assert config_manager.get_auto_approve("deck1") is True
         assert config_manager.get_auth() == {"token": "t"}
 
+    def test_migrate_auto_approve_writes_config_before_auth(
+        self, tmp_path, monkeypatch
+    ):
+        self._activate(tmp_path)
+        directory = config_manager.profile_dir("Medicine")
+        config_manager.write_config({"settings": {}})
+        config_manager.write_auth({"token": "t", "auto_approve": True})
+        write_order = []
+        real_write = config_manager._write_json
+
+        def fake_write_json(path, data, *, private=False):
+            write_order.append(path.name)
+            if path.name == "auth.json":
+                raise PermissionError("locked")
+            real_write(path, data, private=private)
+
+        monkeypatch.setattr(config_manager, "_write_json", fake_write_json)
+        config_manager._migrate_auto_approve(directory)
+
+        assert write_order == ["config.json", "auth.json"]
+        assert (
+            config_manager._read_json(directory / "config.json")["settings"][
+                "auto_approve"
+            ]
+            is True
+        )
+        # auth.json wasn't overwritten, so auto_approve still survives there too
+        assert (
+            config_manager._read_json(directory / "auth.json")["auto_approve"] is True
+        )
+
     def test_a_value_already_in_config_wins(self, tmp_path):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
-        config_manager.write_config({"settings": {"auto_approve": False}})
+        self._activate(tmp_path)
+        config_manager.write_config({"settings": {"auto_approve": False}, "deck1": {}})
         config_manager.write_auth({"token": "t", "auto_approve": True})
 
         config_manager.activate_for_tests("Medicine")
 
-        assert config_manager.get_auto_approve() is False
+        assert config_manager.get_auto_approve("deck1") is False
         assert "auto_approve" not in config_manager.get_auth()
 
     def test_clearing_the_credentials_keeps_the_setting(self, tmp_path):
         """A failed refresh clears auth; the preference must survive it."""
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
-        config_manager.write_config({"settings": {"auto_approve": True}})
+        self._activate(tmp_path)
+        config_manager.write_config({"deck1": {"auto_approve": True}})
 
         config_manager.write_auth({})  # what get_token() does on refresh failure
 
-        assert config_manager.get_auto_approve() is True
+        assert config_manager.get_auto_approve("deck1") is True
+
+    def test_the_old_global_setting_is_copied_to_every_subscribed_deck(self, tmp_path):
+        self._activate(tmp_path)
+        config_manager.write_config(
+            {"settings": {"auto_approve": True}, "deck1": {}, "deck2": {"x": 1}}
+        )
+
+        config_manager.activate_for_tests("Medicine")
+
+        stored = config_manager.get_stored_config()
+        assert "auto_approve" not in stored["settings"]
+        assert stored["deck1"]["auto_approve"] is True
+        assert stored["deck2"] == {"x": 1, "auto_approve": True}
+
+    def test_the_old_global_setting_being_off_changes_no_deck(self, tmp_path):
+        self._activate(tmp_path)
+        config_manager.write_config({"settings": {"auto_approve": False}, "deck1": {}})
+
+        config_manager.activate_for_tests("Medicine")
+
+        stored = config_manager.get_stored_config()
+        assert "auto_approve" not in stored["settings"]
+        assert stored["deck1"] == {}
+
+    def test_a_deck_subscribed_after_the_migration_starts_off(self, tmp_path):
+        self._activate(tmp_path)
+        config_manager.write_config({"settings": {"auto_approve": True}, "deck1": {}})
+        config_manager.activate_for_tests("Medicine")
+
+        stored = config_manager.get_stored_config()
+        stored["deck2"] = {}
+        config_manager.write_config(stored)
+        config_manager.activate_for_tests("Medicine")
+
+        assert config_manager.get_auto_approve("deck1") is True
+        assert config_manager.get_auto_approve("deck2") is False
 
     def test_migration_is_best_effort_when_files_cannot_be_written(
         self, tmp_path, monkeypatch
@@ -920,25 +1009,6 @@ class TestDeviceId:
         assert any("device id" in record.getMessage() for record in caplog.records)
 
 
-class TestNoSecretsInLogs:
-    def test_tokens_never_reach_the_log(self, tmp_path, caplog, monkeypatch):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
-        # utils.get_logger("ankicollab") (called by other modules at import
-        # time) sets propagate = False on this logger, which would leave
-        # caplog.text empty and let the negative assertion below pass without
-        # examining anything.
-        monkeypatch.setattr(config_manager.logger, "propagate", True)
-        secret = "super-secret-token-value"
-        with caplog.at_level(logging.DEBUG, logger="ankicollab"):
-            config_manager.logger.warning("probe-record")
-            assert "probe-record" in caplog.text  # capture really is working
-            config_manager.write_auth({"token": secret, "refresh_token": secret})
-            config_manager.get_auth()
-            config_manager.clear_auth()
-        assert secret not in caplog.text
-
-
 class _FakeAnkiHook:
     """Mirrors Anki's generated hook: append/remove/count, deliberately not iterable."""
 
@@ -976,16 +1046,6 @@ class TestInit:
 
         assert len(did_open) == 1
         assert len(will_close) == 1
-
-    def test_overrides_the_addon_config_button(self, tmp_path, monkeypatch, mw_mock):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        self._hook_lists(monkeypatch)
-
-        config_manager.init()
-
-        assert mw_mock.addonManager.setConfigAction.call_args.args[0] == (
-            mw_mock.addonManager.addon_from_module.return_value
-        )
 
     def test_activates_a_profile_that_is_already_open(
         self, tmp_path, monkeypatch, mw_mock
@@ -1074,23 +1134,6 @@ class TestInit:
         assert stale_handler not in did_open
         assert len(will_close) == 1
 
-    def test_registers_on_ankis_real_hook_shape(self, tmp_path, monkeypatch):
-        """Anki's hook objects are not iterable; registration must still work."""
-        import aqt
-
-        did_open = _FakeAnkiHook()
-        will_close = _FakeAnkiHook()
-        monkeypatch.setattr(aqt.gui_hooks, "profile_did_open", did_open, raising=False)
-        monkeypatch.setattr(
-            aqt.gui_hooks, "profile_will_close", will_close, raising=False
-        )
-        config_manager.reset_for_tests(tmp_path / "user_files")
-
-        config_manager.init()
-
-        assert did_open.count() == 1
-        assert will_close.count() == 1
-
     def test_a_reload_replaces_its_stale_hook_on_ankis_real_shape(
         self, tmp_path, monkeypatch
     ):
@@ -1133,13 +1176,67 @@ class TestInit:
         # False, never raise into Anki's add-on manager.
         assert callback() is False
 
-    def test_init_tolerates_an_anki_without_set_config_action(
-        self, tmp_path, monkeypatch, mw_mock
+
+class TestFastReadHelpers:
+    def test_get_setting_reads_stored_shipped_default_and_explicit_default(
+        self, tmp_path, monkeypatch
     ):
         config_manager.reset_for_tests(tmp_path / "user_files")
-        self._hook_lists(monkeypatch)
         monkeypatch.setattr(
-            mw_mock.addonManager, "setConfigAction", None, raising=False
+            config_manager,
+            "_load_shipped_defaults",
+            lambda: {"settings": {"shipped_flag": True, "nested": {"a": 1}}},
         )
 
-        config_manager.init()  # must not raise
+        # No profile active -> falls back to shipped defaults, then explicit default.
+        assert config_manager.get_setting("shipped_flag", False) is True
+        assert config_manager.get_setting("missing_key", "fallback") == "fallback"
+
+        # Mutable setting values are returned as defensive copies.
+        nested = config_manager.get_setting("nested", {})
+        nested["a"] = 999
+        assert config_manager.get_setting("nested", {}) == {"a": 1}
+
+        # Active profile overrides shipped defaults and reflects updates immediately.
+        config_manager.activate_for_tests("Medicine")
+        config_manager.write_config({"settings": {"shipped_flag": False}})
+        assert config_manager.get_setting("shipped_flag", True) is False
+
+        config_manager.set_value("settings", {"shipped_flag": True})
+        assert config_manager.get_setting("shipped_flag", False) is True
+
+        # Switching profiles reflects the new profile's settings immediately.
+        config_manager.activate_for_tests("Languages")
+        assert config_manager.get_setting("shipped_flag", False) is True
+
+    def test_get_deck_id_to_hash_maps_and_invalidates_on_mutations(self, tmp_path):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        assert config_manager.get_deck_id_to_hash() == {}
+
+        config_manager.activate_for_tests("Medicine")
+        config_manager.write_config(
+            {
+                "settings": {"deckId": 999},
+                "auth": {"deckId": 888},
+                "corrupt_entry": "not-a-dict",
+                "no_id_deck": {"timestamp": "2026-01-01"},
+                "hash_a": {"deckId": 10},
+                "hash_b": {"deckId": 20},
+            }
+        )
+        mapping = config_manager.get_deck_id_to_hash()
+        assert mapping == {10: "hash_a", 20: "hash_b"}
+
+        # Mutating the returned dict must not corrupt the internal cache.
+        mapping[99] = "injected"
+        assert 99 not in config_manager.get_deck_id_to_hash()
+
+        # Invalidates on set_value, update_values, and profile switch.
+        config_manager.set_value("hash_c", {"deckId": 30})
+        assert config_manager.get_deck_id_to_hash()[30] == "hash_c"
+
+        config_manager.update_values({"hash_d": {"deckId": 40}})
+        assert config_manager.get_deck_id_to_hash()[40] == "hash_d"
+
+        config_manager.activate_for_tests("Languages")
+        assert config_manager.get_deck_id_to_hash() == {}

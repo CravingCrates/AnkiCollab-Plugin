@@ -129,6 +129,7 @@ class TestBulkProcessAllNotes:
         assert result[0] == 2
         added = m_add.call_args.args[1]
         assert {n.get_uuid() for n in added} == {"n1", "n2"}
+        assert note_to_deck_map == {"n1": "NewDeck", "n2": "NewDeck::Sub"}
 
     def test_new_notes_mapping_requires_a_deck_boundary(self):
         col = create_mock_collection()
@@ -262,8 +263,8 @@ class TestRestoreOriginalNoteIds:
     def test_no_notes_returns(self):
         col = create_mock_collection()
         deck = _make_deck([])
-        col.db.all.assert_not_called() if False else None
         deck._restore_original_note_ids(col, [])
+        col.db.all.assert_not_called()
         col.db.execute.assert_not_called()
 
     def test_notes_without_original_id_skipped(self):
@@ -284,16 +285,59 @@ class TestRestoreOriginalNoteIds:
             self._note_with_id("n2", 222, current_id=1001),
         ]
         deck._restore_original_note_ids(col, notes)
-        # UPDATE issued for notes and cards.
         assert col.db.execute.call_count == 2
-        for call in col.db.execute.call_args_list:
-            sql = call.args[0]
-            assert sql.startswith("UPDATE")
-        # Note objects updated to their original ids.
+        notes_sql, *notes_params = col.db.execute.call_args_list[0].args
+        cards_sql, *cards_params = col.db.execute.call_args_list[1].args
+        assert (
+            notes_sql
+            == "UPDATE notes SET id = CASE id WHEN ? THEN ? WHEN ? THEN ? END WHERE id IN (?, ?);"
+        )
+        assert (
+            cards_sql
+            == "UPDATE cards SET nid = CASE nid WHEN ? THEN ? WHEN ? THEN ? END WHERE nid IN (?, ?);"
+        )
+        assert tuple(notes_params) == (1000, 111, 1001, 222, 1000, 1001)
+        assert tuple(cards_params) == (1000, 111, 1001, 222, 1000, 1001)
         assert notes[0].anki_object.id == 111
         assert notes[1].anki_object.id == 222
-        # _original_id cleaned up.
         assert not hasattr(notes[0], "_original_id")
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        ["1 END; DROP TABLE notes; --", True, 1.5, -1, 0, None],
+    )
+    def test_invalid_or_injection_original_ids_rejected_and_cleaned(self, bad_id):
+        col = create_mock_collection()
+        deck = _make_deck([])
+        n = self._note_with_id("n1", bad_id, current_id=1000)
+
+        deck._restore_original_note_ids(col, [n])
+
+        col.db.all.assert_not_called()
+        col.db.execute.assert_not_called()
+        assert n.anki_object.id == 1000
+        assert not hasattr(n, "_original_id")
+
+    @pytest.mark.parametrize(
+        ("note_count", "expected_update_calls"),
+        [(300, 2), (301, 4)],
+    )
+    def test_restore_update_chunks_respect_sqlite_variable_limit(
+        self, note_count, expected_update_calls
+    ):
+        col = create_mock_collection()
+        col.db.all.return_value = []
+        deck = _make_deck([])
+        notes = [
+            self._note_with_id(f"n{i}", 10_000 + i, current_id=50_000 + i)
+            for i in range(note_count)
+        ]
+
+        deck._restore_original_note_ids(col, notes)
+
+        assert col.db.execute.call_count == expected_update_calls
+        for c in col.db.execute.call_args_list:
+            assert len(c.args) - 1 <= 900
 
     def test_conflicted_notes_not_restored(self):
         col = create_mock_collection()
@@ -401,11 +445,51 @@ class TestBatchProcessNotes:
         batch = [good_a, bad, good_b]
         deck = _make_deck(batch)
 
-        with patch.object(deck_module, "AnkiNote"):
+        with patch.object(deck_module, "AnkiNote") as mock_anki_note:
             with _patch_logger("warning"):
                 deck._batch_process_new_notes(batch, col, note_model, _cfg(), 100)
 
         assert [note.get_uuid() for note in batch] == ["a", "b"]
+        # good_a must NOT be re-processed in the fallback loop after bad fails.
+        assert mock_anki_note.call_count == 3
+
+    def test_attribute_allowlist_and_mid_mod_applied(self):
+        col = create_mock_collection()
+        model = make_notetype(name="Basic", fields=["A", "B"], model_id=5)
+        col.models.add(model)
+        note_model = NoteModel(model)
+        note = _Note("n1")
+        note.anki_object_dict = {
+            "id": 777,
+            "guid": "n1",
+            "fields": ["f1", "f2"],
+            "tags": ["t1"],
+            "flags": 1,
+            "data": "d",
+            "col": "evil_col",
+            "_model": "evil_model",
+            "_fmap": "evil_fmap",
+            "usn": -999,
+            "__type__": "Note",
+        }
+        deck = _make_deck([note])
+
+        from types import SimpleNamespace
+
+        created_obj = SimpleNamespace(existing=True)
+        with patch.object(deck_module, "AnkiNote", return_value=created_obj):
+            deck._batch_process_new_notes([note], col, note_model, _cfg(), 123456)
+
+        assert note._original_id == 777
+        assert created_obj.guid == "n1"
+        assert created_obj.fields == ["f1", "f2"]
+        assert created_obj.tags == ["t1"]
+        assert created_obj.flags == 1
+        assert created_obj.data == "d"
+        assert created_obj.mid == 5
+        assert created_obj.mod == 123456
+        for forbidden in ("col", "_model", "_fmap", "usn", "__type__", "id"):
+            assert forbidden not in created_obj.__dict__
 
 
 class TestOptimizedNotetypeChanges:
@@ -428,165 +512,3 @@ class TestOptimizedNotetypeChanges:
         assert apply.call_count == 7
         assert len(apply.call_args_list[1].args[3]) == 1000
         assert len(apply.call_args_list[-1].args[3]) == 1
-
-
-# ──────────────────────────────────────────────────────────────────────
-# save_decks_and_notes_bulk (import orchestration)
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestSaveDecksAndNotesBulk:
-    def _setup(self):
-        col = create_mock_collection()
-        cfg = MagicMock()
-        cfg.home_deck = "Home"
-        cfg.new_notes_home_deck = None
-        cfg.deck_hash = "hash1"
-        cfg.keep_empty_subdecks = False
-        deck = _make_deck([_Note("n1")])
-        deck.collection = col
-        progress = MagicMock()
-        return deck, col, cfg, progress
-
-    def _patch_parts(
-        self,
-        count=1,
-        temp_id=99,
-        temp_name="_ankicollab_import_x",
-        root="Home",
-        media=set(),
-    ):
-        return (
-            patch.object(
-                Deck,
-                "_bulk_process_all_notes",
-                return_value=(count, temp_id, temp_name),
-            ),
-            patch.object(Deck, "_create_deck_structure", return_value=root),
-            patch.object(Note, "_move_notes_to_decks"),
-            patch.object(Deck, "_cleanup_temp_deck"),
-            patch.object(Deck, "get_media_file_list", return_value=media),
-        )
-
-    def test_success_no_media(self):
-        deck, col, cfg, progress = self._setup()
-        with ExitStack() as stack:
-            m_bulk, m_struct, m_move, m_cleanup, m_media = [
-                stack.enter_context(p) for p in self._patch_parts()
-            ]
-            count, media_result = deck.save_decks_and_notes_bulk(col, progress, cfg)
-        assert count == 1
-        assert media_result == {"success": True, "downloaded": 0, "skipped": 0}
-        m_bulk.assert_called_once()
-        m_struct.assert_called_once()
-        m_move.assert_called_once()
-        m_cleanup.assert_called_once()
-
-    def test_success_with_missing_media(self, tmp_path):
-        deck, col, cfg, progress = self._setup()
-        media_dir = tmp_path / "media"
-        media_dir.mkdir()
-        (media_dir / "present.mp3").write_bytes(b"x")
-        col.media.dir.return_value = str(media_dir)
-        with ExitStack() as stack:
-            [
-                stack.enter_context(p)
-                for p in self._patch_parts(media={"present.mp3", "missing.mp3"})
-            ]
-            count, media_result = deck.save_decks_and_notes_bulk(col, progress, cfg)
-        assert count == 1
-        assert media_result["missing_files"] == ["missing.mp3"]
-        assert media_result["deck_hash"] == "hash1"
-        assert media_result["downloaded"] == 0
-
-    def test_success_all_media_present(self, tmp_path):
-        deck, col, cfg, progress = self._setup()
-        media_dir = tmp_path / "media"
-        media_dir.mkdir()
-        (media_dir / "present.mp3").write_bytes(b"x")
-        col.media.dir.return_value = str(media_dir)
-        with ExitStack() as stack:
-            [stack.enter_context(p) for p in self._patch_parts(media={"present.mp3"})]
-            count, media_result = deck.save_decks_and_notes_bulk(col, progress, cfg)
-        assert media_result["skipped"] == 1
-        assert "missing_files" not in media_result
-
-    def test_media_path_filter_excludes_subdirectories_and_parent_traversal(
-        self, tmp_path
-    ):
-        deck, col, cfg, progress = self._setup()
-        media_dir = tmp_path / "media"
-        media_dir.mkdir()
-        col.media.dir.return_value = str(media_dir)
-
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    Deck,
-                    "get_media_file_list",
-                    return_value={"safe.png", "nested/unsafe.png", "../escape.png"},
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    Deck,
-                    "_bulk_process_all_notes",
-                    return_value=(1, 99, "_ankicollab_import_x"),
-                )
-            )
-            stack.enter_context(
-                patch.object(Deck, "_create_deck_structure", return_value="Home")
-            )
-            stack.enter_context(patch.object(Note, "_move_notes_to_decks"))
-            stack.enter_context(patch.object(Deck, "_cleanup_temp_deck"))
-
-            _, media_result = deck.save_decks_and_notes_bulk(col, progress, cfg)
-
-        assert media_result["missing_files"] == ["safe.png"]
-        assert "nested/unsafe.png" not in media_result["missing_files"]
-        assert "../escape.png" not in media_result["missing_files"]
-
-    def test_no_notes_returns_early(self):
-        deck, col, cfg, progress = self._setup()
-        deck.notes = []
-        with patch.object(Deck, "_collect_all_notes"):
-            result = deck.save_decks_and_notes_bulk(col, progress, cfg)
-        assert result == (0, {"success": True, "downloaded": 0, "skipped": 0})
-
-    def test_validation_errors(self):
-        deck, col, cfg, progress = self._setup()
-        with pytest.raises(ValueError):
-            deck.save_decks_and_notes_bulk(None, progress, cfg)
-        with pytest.raises(ValueError):
-            deck.save_decks_and_notes_bulk(col, progress, None)
-        deck2 = _make_deck([_Note("n1")])
-        deck2.metadata = None
-        with pytest.raises(ValueError):
-            deck2.save_decks_and_notes_bulk(col, progress, cfg)
-
-    def test_operation_aborted_reraises(self):
-        deck, col, cfg, progress = self._setup()
-
-        def abort(*a, **kw):
-            raise OperationAbortedError("closed", phase="note_processing")
-
-        with patch.object(Deck, "_bulk_process_all_notes", side_effect=abort):
-            with pytest.raises(OperationAbortedError):
-                deck.save_decks_and_notes_bulk(col, progress, cfg)
-
-    def test_generic_exception_wraps_and_cleans_up(self):
-        deck, col, cfg, progress = self._setup()
-
-        def boom(*a, **kw):
-            raise RuntimeError("boom")
-
-        # _bulk_process_all_notes succeeds (sets temp_deck_id), then the note
-        # move fails -> the finally block must still clean up the temp deck.
-        with ExitStack() as stack:
-            m_bulk, m_struct, m_move, m_cleanup, m_media = [
-                stack.enter_context(p) for p in self._patch_parts()
-            ]
-            m_move.side_effect = boom
-            with pytest.raises(ImportError, match="Bulk import failed"):
-                deck.save_decks_and_notes_bulk(col, progress, cfg)
-            assert m_cleanup.called

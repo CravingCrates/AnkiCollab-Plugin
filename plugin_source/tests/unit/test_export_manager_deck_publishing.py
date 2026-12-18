@@ -49,8 +49,13 @@ class TestHandleExportGuards:
         warning.assert_called_once()
         backup.assert_not_called()
 
-    def test_a_missing_deck_is_rejected_as_filtered(self, mw_mock):
-        mw_mock.col.decks.get.return_value = None
+    @pytest.mark.parametrize(
+        "deck_obj",
+        [None, {"id": 7, "name": "F", "dyn": True}],
+        ids=["missing", "filtered"],
+    )
+    def test_a_missing_or_filtered_deck_is_rejected(self, mw_mock, deck_obj):
+        mw_mock.col.decks.get.return_value = deck_obj
         with (
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.create_backup") as backup,
@@ -60,28 +65,6 @@ class TestHandleExportGuards:
 
         info.assert_called_once()
         backup.assert_not_called()
-
-    def test_a_filtered_deck_is_rejected(self, mw_mock):
-        mw_mock.col.decks.get.return_value = {"id": 7, "name": "F", "dyn": True}
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch("export_manager.create_backup") as backup,
-            patch("export_manager.aqt.utils.showInfo") as info,
-        ):
-            handle_export(7)
-
-        info.assert_called_once()
-        backup.assert_not_called()
-
-    def test_a_missing_deck_is_looked_up_without_a_fallback_stub(self, mw_mock):
-        mw_mock.col.decks.get.return_value = {"id": 7, "name": "Deck", "dyn": False}
-        with (
-            patch("export_manager.is_collection_available", return_value=True),
-            patch("export_manager.get_maintainer_data", return_value=(None, False)),
-            patch("export_manager.aqt.utils.showWarning"),
-        ):
-            handle_export(7)
-
         assert mw_mock.col.decks.get.call_args.args == (7,)
         assert mw_mock.col.decks.get.call_args.kwargs == {"default": False}
 
@@ -377,17 +360,22 @@ class TestOnExportDeckCreated:
 
         assert fake_datetime.now.call_args.args == (export_manager.timezone.utc,)
 
-    def test_an_empty_config_is_initialised_before_writing(self, mw_mock):
-        config_manager.write_config({})
+    def test_a_none_config_is_initialised_before_writing(self, mw_mock):
         with (
             patch.object(export_manager, "mw", mw_mock),
+            patch("export_manager.config_manager.get_stored_config", return_value=None),
+            patch("export_manager.config_manager.write_config") as mock_write,
             patch("export_manager.aqt.utils.askUser", return_value=False),
             patch("export_manager.aqt.utils.showInfo"),
             patch("export_manager._on_export_media_uploaded"),
         ):
             _on_export_deck_created({"status": 1, "message": "h"}, 3, [], {})
 
-        assert set(config_manager.get_stored_config()) == {"h"}
+        written = mock_write.call_args.args[0]
+        assert set(written) == {"h"}
+        assert (
+            written["h"]["personal_tags"] is not export_manager.DEFAULT_PROTECTED_TAGS
+        )
 
     def test_a_missing_deck_hash_is_not_stored(self, mw_mock, monkeypatch):
         mocks = self._run(

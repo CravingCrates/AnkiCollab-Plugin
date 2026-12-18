@@ -2,8 +2,10 @@ import asyncio
 import json
 import os
 import re
+import stat
 import sys
 import traceback
+from pathlib import Path
 import requests
 
 import aqt
@@ -37,7 +39,7 @@ from aqt.errors import show_exception
 from datetime import datetime, timezone
 import subprocess
 
-from typing import Callable, Tuple, Dict, List, Any, Optional, Set
+from typing import Callable, Iterable, Tuple, Dict, List, Any, Optional, Set
 import os
 
 from . import config_manager
@@ -57,7 +59,7 @@ from .crowd_anki.representation import deck_initializer
 from .crowd_anki.representation.deck import Deck
 
 from .auth_manager import auth_manager
-from .var_defs import DEFAULT_PROTECTED_TAGS
+from .var_defs import DEFAULT_PROTECTED_TAGS, PREFIX_PROTECTED_FIELDS
 
 from .utils import (
     get_deck_hash_from_did,
@@ -121,13 +123,34 @@ def _is_valid_media_file(filepath: str) -> bool:
         filepath: Full path to the media file
 
     Returns:
-        True if the file exists and meets minimum size, False otherwise
+        True if the file exists, is a regular file, and meets minimum size, False otherwise
     """
     try:
-        stat = os.stat(filepath)
-        return stat.st_size >= 100  # 100 bytes
+        st = os.stat(filepath)
+        return stat.S_ISREG(st.st_mode) and st.st_size >= 100  # 100 bytes
     except (OSError, TypeError):
         return False
+
+
+def _replace_field_media(content: str, mapping: Dict[str, str]) -> str:
+    """Replace matched media ``fname`` spans in one pass per regex without substring corruption."""
+    if not mapping:
+        return content
+
+    def _replace(m: re.Match) -> str:
+        fname = m.group("fname")
+        new_name = mapping.get(fname)
+        if not new_name:
+            return m.group(0)
+        start = m.start("fname") - m.start(0)
+        end = m.end("fname") - m.start(0)
+        full = m.group(0)
+        return full[:start] + new_name + full[end:]
+
+    updated = content
+    for media_regex in ALL_COMPILED_MEDIA_REGEXES:
+        updated = media_regex.sub(_replace, updated)
+    return updated
 
 
 def _filter_valid_filename_mapping(
@@ -153,11 +176,35 @@ def _filter_valid_filename_mapping(
             logger.warning("Cannot get media directory for validation")
             return {}
 
+    resolved_media_dir = Path(media_dir).resolve()
     valid_mapping = {}
     skipped_count = 0
 
     for old_filename, new_filename in filename_mapping.items():
+        if (
+            not new_filename
+            or not isinstance(new_filename, str)
+            or "/" in new_filename
+            or "\\" in new_filename
+            or "\x00" in new_filename
+            or new_filename in (".", "..")
+        ):
+            skipped_count += 1
+            logger.warning(
+                f"Skipping media reference update: invalid filename: {new_filename}"
+            )
+            continue
         new_filepath = os.path.join(media_dir, new_filename)
+        try:
+            resolved_target = Path(new_filepath).resolve()
+            if not resolved_target.is_relative_to(resolved_media_dir):
+                raise ValueError("Path escapes media directory")
+        except (OSError, ValueError):
+            skipped_count += 1
+            logger.warning(
+                f"Skipping media reference update: unsafe media path: {new_filename}"
+            )
+            continue
         if _is_valid_media_file(new_filepath):
             valid_mapping[old_filename] = new_filename
         else:
@@ -238,32 +285,33 @@ def get_maintainer_data(deckHash):
     from .api_client import api_client
 
     token = auth_manager.get_token()
-    auto_approve = config_manager.get_auto_approve()
+    auto_approve = config_manager.get_auto_approve(deckHash)
 
     if token:
         try:
             token_check_response = api_client.post_empty("/CheckUserToken")
-            if token_check_response.status_code == 200:
-                token_res = token_check_response.text
-                if token_res != "true":
-                    from .menu import force_logout  # bypass circular import
+            if token_check_response.status_code in (401, 403) or (
+                token_check_response.status_code == 200
+                and token_check_response.text != "true"
+            ):
+                from .menu import force_logout  # bypass circular import
 
-                    if auth_manager.refresh_token():
-                        token = auth_manager.get_token()
-                        token_check_response = api_client.post_empty("/CheckUserToken")
-                        if (
-                            token_check_response.status_code != 200
-                            or token_check_response.text != "true"
-                        ):
-                            mw.taskman.run_on_main(
-                                force_logout
-                            )  # Schedule UI action on main thread
-                            token = ""
-                    else:
+                if auth_manager.refresh_token():
+                    token = auth_manager.get_token()
+                    token_check_response = api_client.post_empty("/CheckUserToken")
+                    if (
+                        token_check_response.status_code != 200
+                        or token_check_response.text != "true"
+                    ):
                         mw.taskman.run_on_main(
                             force_logout
                         )  # Schedule UI action on main thread
                         token = ""
+                else:
+                    mw.taskman.run_on_main(
+                        force_logout
+                    )  # Schedule UI action on main thread
+                    token = ""
         except Exception as e:
             logger.error(f"Error checking token: {e}")
             # Network error, return current token but don't force logout
@@ -326,28 +374,16 @@ def update_media_references(
                 continue
 
             modified_note = False
+            note_mapping = {
+                old_filename: filename_mapping[old_filename]
+                for old_filename in old_filenames
+                if old_filename in filename_mapping
+            }
             for i, field_content in enumerate(note.fields):
-                updated_content = field_content
-
-                for old_filename in old_filenames:
-                    if old_filename not in filename_mapping:
-                        continue
-                    new_filename = filename_mapping[old_filename]
-
-                    def make_replacer(old_name, new_name):
-                        return lambda m: m.group(0).replace(old_name, new_name)
-
-                    replacer = make_replacer(old_filename, new_filename)
-
-                    # Apply all regex patterns for this filename
-                    for media_regex in ALL_COMPILED_MEDIA_REGEXES:
-                        new_content = media_regex.sub(replacer, updated_content)
-                        if new_content != updated_content:
-                            updated_content = new_content
-                            modified_note = True
-
+                updated_content = _replace_field_media(field_content, note_mapping)
                 if updated_content != field_content:
                     note.fields[i] = updated_content
+                    modified_note = True
 
             if modified_note:
                 updated_notes.append(note)
@@ -401,10 +437,6 @@ def _compute_media_reference_updates(
 
     updates = []
 
-    # Local helpers (reuse compiled regexes)
-    def make_replacer(old_name, new_name):
-        return lambda m: m.group(0).replace(old_name, new_name)
-
     total = len(notes_to_update)
     processed = 0
     for note_guid, old_filenames in notes_to_update.items():
@@ -418,21 +450,17 @@ def _compute_media_reference_updates(
                 continue
             original_fields = list(note.fields)
             new_fields = list(note.fields)
+            note_mapping = {
+                old_filename: filename_mapping[old_filename]
+                for old_filename in old_filenames
+                if old_filename in filename_mapping
+            }
             modified = False
             for idx, content in enumerate(original_fields):
-                updated_content = content
-                for old_filename in old_filenames:
-                    new_filename = filename_mapping.get(old_filename)
-                    if not new_filename:
-                        continue
-                    replacer = make_replacer(old_filename, new_filename)
-                    for media_regex in ALL_COMPILED_MEDIA_REGEXES:
-                        new_content = media_regex.sub(replacer, updated_content)
-                        if new_content != updated_content:
-                            updated_content = new_content
-                            modified = True
+                updated_content = _replace_field_media(content, note_mapping)
                 if updated_content != content:
                     new_fields[idx] = updated_content
+                    modified = True
             if modified:
                 updates.append(
                     {
@@ -486,32 +514,30 @@ def _apply_media_reference_updates(
 
     notes_to_save = []
 
-    def make_replacer(old_name, new_name):
-        return lambda m: m.group(0).replace(old_name, new_name)
-
     for upd in updates:
         try:
             note = mw.col.get_note(upd["note_id"])  # type: ignore
             if not note:
                 continue
-            if note.mod != upd["mod"]:
-                # Note changed after background processing; recompute on fresh fields.
+            old_filenames = upd.get("old_filenames", [])
+            all_mappings_still_valid = bool(old_filenames) and all(
+                fn in filename_mapping for fn in old_filenames
+            )
+            if note.mod != upd["mod"] or not all_mappings_still_valid:
+                # Note changed or a target media file vanished after background
+                # computation; recompute on current fields using surviving mappings.
+                note_mapping = {
+                    old_filename: filename_mapping[old_filename]
+                    for old_filename in old_filenames
+                    if old_filename in filename_mapping
+                }
                 fresh_fields = list(note.fields)
                 changed_any = False
                 for idx, content in enumerate(fresh_fields):
-                    updated_content = content
-                    for old_filename in upd["old_filenames"]:
-                        new_filename = filename_mapping.get(old_filename)
-                        if not new_filename:
-                            continue
-                        replacer = make_replacer(old_filename, new_filename)
-                        for media_regex in ALL_COMPILED_MEDIA_REGEXES:
-                            new_content = media_regex.sub(replacer, updated_content)
-                            if new_content != updated_content:
-                                updated_content = new_content
-                                changed_any = True
+                    updated_content = _replace_field_media(content, note_mapping)
                     if updated_content != content:
                         fresh_fields[idx] = updated_content
+                        changed_any = True
                 if changed_any:
                     note.fields = fresh_fields
                     notes_to_save.append(note)
@@ -1020,6 +1046,19 @@ def _sync_handle_media_upload(
         }
 
 
+def _tags_to_strip_on_export(personal_tags: Iterable[str]) -> List[str]:
+    """Keep AnkiCollab_Protect tags in upload payloads so the backend can enforce field protection."""
+    protect_lower = PREFIX_PROTECTED_FIELDS.lower()
+    protect_sub_lower = f"{protect_lower}::"
+    return [
+        tag
+        for tag in personal_tags
+        if not (
+            tag.lower() == protect_lower or tag.lower().startswith(protect_sub_lower)
+        )
+    ]
+
+
 def _submit_deck_op(
     deck: Deck,
     did: int,
@@ -1028,6 +1067,7 @@ def _submit_deck_op(
     media_files_info: List[Dict],
     media_file_paths: Dict[str, str],
     media_files_refresh: Optional[List[Tuple[str, str]]] = None,
+    auto_approve: bool = False,
 ) -> Optional[Tuple[str, str, List[Dict], Dict[str, str], bool]]:
     assert mw.col is not None, "Collection must be available for deck submission"
     deckHash = get_deck_hash_from_did(did)
@@ -1043,32 +1083,28 @@ def _submit_deck_op(
             logger.warning(f"Deck refresh inside submission op failed; proceeding: {e}")
 
     # Always remove personal tags before serialization (must be after refresh if refresh occurred)
-    personal_tags = get_personal_tags(deckHash)
+    personal_tags = _tags_to_strip_on_export(get_personal_tags(deckHash))
     if personal_tags:
         deck_initializer.remove_tags_from_notes(deck, personal_tags)
 
     newName = get_local_deck_from_hash(deckHash)
     deckPath = mw.col.decks.name(did)  # type: ignore
 
-    token, force_overwrite = get_maintainer_data(deckHash)
+    token, _ = get_maintainer_data(deckHash)
+
+    auto_approve = bool(auto_approve)
 
     if media_files_info and not token:
         # We raise an exception to be caught by QueryOp's failure handler
         raise ValueError("Login required to upload media with suggestion.")
 
-    if not token and force_overwrite:
-        # Invalid state, token expired but auto-approve was likely set
+    if not token and auto_approve:
+        # Invalid state, token expired but auto-approve was requested
         raise ValueError(
             "Login expired or invalid. Please log in again via AnkiCollab menu."
         )
 
-    # Adjust rationale/commit based on maintainer status
-    effective_rationale = rationale
-    effective_commit_text = commit_text
-    if token and force_overwrite:
-        effective_rationale = 10  # Other
-        effective_commit_text = ""  # Useless anyway
-    elif rationale is None:
+    if rationale is None:
         # Should be caught by UI, but handle defensively
         raise ValueError("Submission rationale is missing.")
 
@@ -1082,9 +1118,9 @@ def _submit_deck_op(
         "deck_path": deckPath,
         "new_name": newName,
         "deck": deck_res,
-        "rationale": effective_rationale,
-        "commit_text": effective_commit_text,
-        "force_overwrite": force_overwrite,
+        "rationale": rationale,
+        "commit_text": "" if commit_text is None else commit_text,
+        "force_overwrite": auto_approve,
     }
     try:
         from .api_client import api_client
@@ -1094,7 +1130,7 @@ def _submit_deck_op(
         response.raise_for_status()
 
         logger.info(f"Deck submission response status: {response.status_code}")
-        if force_overwrite:
+        if auto_approve:
             try:
                 store = note_status.CollabNoteStore.for_current_profile()
                 if store is not None:
@@ -1568,10 +1604,22 @@ def _start_media_upload(
     op.run_in_background()
 
 
-def suggest_notes(nids: List[int], rationale_id: int, editor: Optional[Any] = None):
-    """Suggest changes for specific notes."""
+def suggest_notes(
+    nids: List[int],
+    rationale_id: int,
+    editor: Optional[Any] = None,
+    add_cards_window: Optional[Any] = None,
+):
+    """Suggest changes for specific notes.
+
+    ``add_cards_window`` is the Add window the note was just added from, if any.
+    """
     # use editor.widget if provided, else focusWidget or mw as fallback
-    parent_widget = editor.widget if editor else QApplication.focusWidget() or mw
+    parent_widget = (
+        editor.widget
+        if editor
+        else add_cards_window or QApplication.focusWidget() or mw
+    )
 
     # Check collection availability with user-friendly message
     if not is_collection_available():
@@ -1633,7 +1681,9 @@ def suggest_notes(nids: List[int], rationale_id: int, editor: Optional[Any] = No
         def _on_suggest_failure(e: Exception):
             if isinstance(e, ApiConnectionError):
                 aqt.utils.showWarning(
-                    str(e), title="AnkiCollab - Connection Error", parent=parent_widget
+                    str(e),
+                    title="AnkiCollab - Connection Error",
+                    parent=_live_window(parent_widget) or mw,
                 )
                 return
             if not _handle_operation_aborted(e, "Suggestion"):
@@ -1647,7 +1697,7 @@ def suggest_notes(nids: List[int], rationale_id: int, editor: Optional[Any] = No
             success=lambda result: QTimer.singleShot(
                 0,
                 lambda result=result: _on_suggest_deck_prepared(
-                    result, did, deckHash, rationale_id, editor
+                    result, did, deckHash, rationale_id, editor, add_cards_window
                 ),
             ),
         ).failure(_on_suggest_failure)
@@ -1708,6 +1758,7 @@ def _on_suggest_media_optimized(
     rationale_id: int,
     commit_text: str,
     editor: Optional[Any],
+    auto_approve: bool = False,
 ):
     """Update media references AND FINALLY UPLOAD THE DECK ."""
     # Runs on Main Thread
@@ -1729,6 +1780,7 @@ def _on_suggest_media_optimized(
                 files_info,
                 file_paths,
                 media_files_refresh=media_files,
+                auto_approve=auto_approve,
             ),
             success=lambda result: _on_suggest_deck_submitted(result, editor),
         )
@@ -2088,9 +2140,12 @@ def _create_deck_op(
         except Exception as e:
             logger.warning(f"Deck refresh inside create op failed; proceeding: {e}")
 
-    personal_tags = get_personal_tags(None)  # No hash, so just the global defautls
+    personal_tags = _tags_to_strip_on_export(
+        get_personal_tags(None)  # No hash, so just the global defautls
+    )
     # Always remove protected tags before serialization (must be after refresh if refresh occurred)
-    deck_initializer.remove_tags_from_notes(deck_repr, personal_tags)
+    if personal_tags:
+        deck_initializer.remove_tags_from_notes(deck_repr, personal_tags)
 
     deck_res = json.dumps(
         deck_repr,
@@ -2174,7 +2229,7 @@ def _on_export_deck_created(
                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 "deckId": did,
                 "optional_tags": {},
-                "personal_tags": DEFAULT_PROTECTED_TAGS,
+                "personal_tags": list(DEFAULT_PROTECTED_TAGS),
             }
             config_manager.write_config(strings_data)
 
@@ -2234,7 +2289,13 @@ def _on_export_media_uploaded(upload_result: Dict[str, Any]):
     # No rating request after initial export
 
 
-def get_commit_info(default_opt=0, parent=None):
+def get_commit_info(default_opt=0, parent=None, auto_approve=None):
+    """Asks what kind of change this is.
+
+    Returns ``(rationale, details, auto_approve)``, or ``(None, None, False)``
+    if cancelled. Pass ``auto_approve`` to offer the auto-approve checkbox,
+    pre-filled with that value; leave it as ``None`` where it does not apply.
+    """
     options = [
         "None",
         "Deck Creation",
@@ -2259,7 +2320,7 @@ def get_commit_info(default_opt=0, parent=None):
 
     dialog = QDialog(parent)
     dialog.setWindowTitle("Suggest Changes")
-    dialog.setFixedWidth(320)
+    dialog.setFixedWidth(340)
     dialog.setStyleSheet(get_dialog_style())
 
     layout = QVBoxLayout()
@@ -2332,6 +2393,17 @@ def get_commit_info(default_opt=0, parent=None):
     textEdit.textChanged.connect(checkLength)
     layout.addWidget(textEdit)
 
+    autoApproveCheckbox = None
+    if auto_approve is not None:
+        autoApproveCheckbox = QCheckBox("Approve automatically (maintainers only)")
+        autoApproveCheckbox.setChecked(bool(auto_approve))
+        autoApproveCheckbox.setStyleSheet(f"color: {colors['text_primary']};")
+        autoApproveCheckbox.setToolTip(
+            "Skips review if you maintain this deck. If you don't, it goes to the "
+            "maintainers for review as usual."
+        )
+        layout.addWidget(autoApproveCheckbox)
+
     # Keyboard shortcut hint
     hintLabel = QLabel("Ctrl+Enter to submit")
     hintLabel.setStyleSheet(f"font-size: 10px; color: {colors['text_muted']};")
@@ -2370,12 +2442,16 @@ def get_commit_info(default_opt=0, parent=None):
                 listWidget.row(selected_item) + 1
             )  # +1 because we skipped "None"
             additional_info = textEdit.toPlainText().strip()
-            return rationale, additional_info
+            return (
+                rationale,
+                additional_info,
+                autoApproveCheckbox is not None and autoApproveCheckbox.isChecked(),
+            )
         else:
             aqt.utils.tooltip("No rationale selected.", parent=dialog)
-            return None, None
+            return None, None, False
 
-    return None, None
+    return None, None, False
 
 
 def _prepare_deck_for_suggestion(
@@ -2412,15 +2488,41 @@ def _prepare_deck_for_suggestion(
     return deck_repr, media_files
 
 
+def _live_window(window: Optional[Any]) -> Optional[Any]:
+    """Return *window* if its Qt widget is still alive and visible, else ``None``."""
+    if window is None:
+        return None
+    try:
+        is_visible = getattr(window, "isVisible", None)
+        if callable(is_visible) and is_visible() is False:
+            return None
+    except RuntimeError:
+        return None
+    return window
+
+
+def _focus_first_field(add_cards_window: Any) -> None:
+    """Puts the cursor back in the Add window, ready for the next note."""
+    try:
+        add_cards_window.activateWindow()
+        add_cards_window.editor.web.setFocus()
+        add_cards_window.editor.web.eval("focusField(0);")
+    except Exception as e:
+        # The window may have closed in the meantime
+        logger.warning(f"Could not refocus the Add window: {e}")
+
+
 def _on_suggest_deck_prepared(
     prepare_result: Tuple[Deck, List[Tuple[str, str]]],
     did: Any,
     deckHash: str,
     rationale_id: int,
     editor: Optional[Any],
+    add_cards_window: Optional[Any] = None,
 ):
     """Success callback after deck preparation for suggestions."""
-    parent_widget = QApplication.focusWidget() or mw
+    live_add_window = _live_window(add_cards_window)
+    parent_widget = live_add_window or QApplication.focusWidget() or mw
 
     # Re-check collection availability after background operation
     if not is_collection_available():
@@ -2435,9 +2537,8 @@ def _on_suggest_deck_prepared(
 
     try:
         # --- Get Commit Info (Main Thread - UI Interaction) ---
-        commit_text = ""
-        final_rationale_id = rationale_id
-        token, force_overwrite = get_maintainer_data(deckHash)  # Check login status
+        # The stored value is only what the dialog's checkbox starts as
+        token, default_auto_approve = get_maintainer_data(deckHash)
 
         if not token:
             aqt.utils.showWarning(
@@ -2446,21 +2547,21 @@ def _on_suggest_deck_prepared(
             )
             return
 
-        if (
-            rationale_id != 6 or editor is not None
-        ) and not force_overwrite:  # Skip dialog for automatic 'New Card' unless from editor or maintainer
-            result = get_commit_info(rationale_id, parent=parent_widget)
-            if result is None or result[0] is None:
-                aqt.utils.tooltip("Suggestion cancelled.", parent=parent_widget)
-                return
-            final_rationale_id, commit_text = result
-        elif force_overwrite:
-            final_rationale_id = 10  # Force 'Other' for maintainer overwrite
-            commit_text = ""
+        result = get_commit_info(
+            rationale_id, parent=parent_widget, auto_approve=default_auto_approve
+        )
+        live_add_window = _live_window(add_cards_window)
+        if live_add_window is not None:
+            _focus_first_field(live_add_window)
+        live_parent = live_add_window or QApplication.focusWidget() or mw
+        if result is None or result[0] is None:
+            aqt.utils.tooltip("Suggestion cancelled.", parent=live_parent)
+            return
+        final_rationale_id, commit_text, auto_approve = result
 
         # Step 2: Optimize Media (Background Op)
         op_optimize = QueryOp(
-            parent=parent_widget,
+            parent=live_parent,
             op=lambda col: _sync_optimize_media_and_update_refs(media_files),
             success=lambda result: _on_suggest_media_optimized(
                 result,
@@ -2470,6 +2571,7 @@ def _on_suggest_deck_prepared(
                 final_rationale_id,
                 commit_text,
                 editor,
+                auto_approve,
             ),
         )
         silent_on_new_cards = (
@@ -2480,11 +2582,12 @@ def _on_suggest_deck_prepared(
         op_optimize.run_in_background()
 
     except Exception as e:
+        err_parent = _live_window(parent_widget) or mw
         if isinstance(e, ApiConnectionError):
             aqt.utils.showWarning(
-                str(e), title="AnkiCollab - Connection Error", parent=parent_widget
+                str(e), title="AnkiCollab - Connection Error", parent=err_parent
             )
             return
         logger.error(f"Error in deck preparation callback: {e}")
         logger.error(traceback.format_exc())
-        show_exception(parent=parent_widget, exception=e)
+        show_exception(parent=err_parent, exception=e)

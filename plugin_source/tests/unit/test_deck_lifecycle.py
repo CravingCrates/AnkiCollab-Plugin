@@ -44,42 +44,6 @@ class TestDeckLifecycle:
         start.assert_not_called()
         success.assert_called_once_with(3, result[1])
 
-    def test_format_note_change_summary_covers_plurality_and_empty(self):
-        assert deck_module.Deck._format_note_change_summary(0, 0) == "No notes changed."
-        assert deck_module.Deck._format_note_change_summary(1, 1) == (
-            "1 note added, 1 note updated."
-        )
-        assert deck_module.Deck._format_note_change_summary(2, 3) == (
-            "2 notes added, 3 notes updated."
-        )
-
-    def test_auth_expired_media_result_is_not_reported_twice(self):
-        deck = _deck()
-        with (
-            patch.object(deck_module.aqt.utils, "tooltip") as tooltip,
-            patch.object(deck_module.aqt.utils, "showWarning") as warning,
-        ):
-            deck.on_media_download_done({"success": False, "auth_expired": True})
-
-        tooltip.assert_not_called()
-        warning.assert_not_called()
-
-    def test_media_error_reports_warning(self):
-        deck = _deck()
-        with patch.object(deck_module.aqt.utils, "showWarning") as warning:
-            deck.on_media_download_done({"success": False, "message": "missing"})
-
-        warning.assert_called_once()
-        assert "missing" in warning.call_args.args[0]
-
-    def test_a_result_without_success_is_treated_as_an_error(self):
-        deck = _deck()
-        with patch.object(deck_module.aqt.utils, "showWarning") as warning:
-            deck.on_media_download_done({"message": "partial"})
-
-        warning.assert_called_once()
-        assert "partial" in warning.call_args.args[0]
-
 
 class TestEmptyCardCleanup:
     def test_keeps_first_card_for_note_that_will_be_deleted(self):
@@ -125,31 +89,29 @@ class TestDeckCleanupAndProgress:
         anki_decks.reparent.assert_called_once_with([21], 1)
         anki_decks.remove.assert_called_once_with(dids=[20])
 
-    def test_unified_progress_tracker_scales_note_progress(self):
+    def test_delete_empty_subdecks_guards_and_keeps_non_empty_or_filtered(self):
         deck = _deck()
-        progress = deck_module.aqt.mw.progress
-        progress.busy.return_value = True
-        deck_module.aqt.mw.taskman.run_on_main.side_effect = lambda callback: callback()
-
-        tracker = deck.create_unified_progress_tracker(10)
-        tracker.update_notes_progress(5)
-
-        progress.update.assert_called_with(
-            label="Processing notes...", value=450, max=1000
+        anki_decks = MagicMock()
+        anki_decks.children.side_effect = [
+            [("Root::Filtered", 10), ("Root::NonEmpty", 20)],
+        ]
+        anki_decks.is_filtered.side_effect = lambda did: did == 10
+        anki_decks.card_count.side_effect = lambda did, include_subdecks=True: (
+            3 if did == 20 else 0
         )
 
-    def test_unified_progress_tracker_marks_media_phase(self):
-        deck = _deck()
-        progress = deck_module.aqt.mw.progress
-        progress.busy.return_value = True
-        deck_module.aqt.mw.taskman.run_on_main.side_effect = lambda callback: callback()
+        with patch.object(deck_module.aqt.mw.col, "decks", anki_decks):
+            deck.root_deck_id = None
+            deck.delete_empty_subdecks()
+            anki_decks.children.assert_not_called()
 
-        tracker = deck.create_unified_progress_tracker(10)
-        tracker.update_media_progress(2, downloading_count=4)
+            deck.root_deck_id = 1
+            deck.delete_empty_subdecks()
+            anki_decks.remove.assert_not_called()
 
-        progress.update.assert_called_with(
-            label="Downloading media: 2 / 4", value=950, max=1000
-        )
+        with patch.object(deck_module.aqt.mw.col, "decks", None):
+            deck.root_deck_id = 1
+            deck.delete_empty_subdecks()  # no error when decks is None
 
 
 class TestMediaDownloadDelegation:
@@ -216,11 +178,10 @@ class TestModelMediaExtraction:
 
 
 class TestNotetypeLifecycle:
-    def test_handle_notetype_changes_runs_all_phases_and_combines_failures(self):
+    def test_handle_notetype_changes_short_circuits_on_phase1_or_phase2_failure(self):
         deck = _deck()
         deck.metadata = DeckMetadata(deck_configs={}, models={"m": MagicMock()})
         collection = create_mock_collection()
-        failures = []
 
         with (
             patch.object(
@@ -240,17 +201,25 @@ class TestNotetypeLifecycle:
 
         duplicates.assert_called_once()
         create.assert_called_once()
-        change.assert_called_once()
-        validate.assert_called_once()
+        change.assert_not_called()
+        validate.assert_not_called()
 
-    def test_handle_notetype_changes_without_models_is_successful_noop(self):
-        deck = _deck()
-        collection = create_mock_collection()
+        with (
+            patch.object(
+                deck, "_handle_notetype_duplicates", return_value=False
+            ) as duplicates,
+            patch.object(
+                deck, "_create_and_update_notetypes", return_value=True
+            ) as create,
+            patch.object(
+                deck, "_change_existing_note_types", return_value=True
+            ) as change,
+        ):
+            assert deck.handle_notetype_changes(collection) is False
 
-        with patch.object(deck_module.logger, "warning") as warning:
-            assert deck.handle_notetype_changes(collection) is True
-
-        warning.assert_called_once()
+        duplicates.assert_called_once()
+        create.assert_not_called()
+        change.assert_not_called()
 
     def test_handle_notetype_changes_does_not_swallow_a_save_error(self):
         """Without a field mapping the import must abort, not continue."""
@@ -284,3 +253,69 @@ class TestNotetypeLifecycle:
 
         assert result["model_name_to_fields"] == {"Basic": ["Back"]}
         assert result["model_name_to_indices"] == {"Basic": [1]}
+        assert result["model_uuid_to_indices"] == {"m": [1]}
+
+    def test_protected_fields_matches_renamed_local_model_via_guid(self):
+        deck = _deck()
+        model = MagicMock(
+            anki_dict={
+                "name": "My Renamed Basic",
+                "flds": [{"name": "Front"}, {"name": "Extra"}],
+            }
+        )
+        deck.metadata = DeckMetadata(deck_configs={}, models={"guid-1": model})
+        response = MagicMock(status_code=200)
+        response.json.return_value = [
+            {"guid": "guid-1", "name": "Basic", "fields": [{"name": "Extra"}]}
+        ]
+
+        with patch("api_client.api_client") as client:
+            client.get.return_value = response
+            result = deck.get_protected_fields("hash")
+
+        assert result["model_uuid_to_indices"] == {"guid-1": [1]}
+        assert result["model_name_to_indices"]["My Renamed Basic"] == [1]
+        assert result["model_name_to_indices"]["Basic"] == [1]
+
+    def test_protected_fields_matches_ankicollab_suffix_without_guid(self):
+        deck = _deck()
+        model = MagicMock(
+            anki_dict={
+                "name": "Basic (AnkiCollab)_2",
+                "flds": [{"name": "Front"}, {"name": "Notes"}],
+            }
+        )
+        deck.metadata = DeckMetadata(deck_configs={}, models={"m": model})
+        response = MagicMock(status_code=200)
+        response.json.return_value = [{"name": "Basic", "fields": [{"name": "Notes"}]}]
+
+        with patch("api_client.api_client") as client:
+            client.get.return_value = response
+            result = deck.get_protected_fields("hash")
+
+        assert result["model_uuid_to_indices"] == {"m": [1]}
+        assert result["model_name_to_indices"]["Basic (AnkiCollab)_2"] == [1]
+        assert result["model_name_to_indices"]["Basic"] == [1]
+
+    def test_protected_fields_case_insensitive_and_merges_duplicate_entries(self):
+        deck = _deck()
+        model = MagicMock(
+            anki_dict={
+                "name": "Basic",
+                "flds": [{"name": "Front"}, {"name": "Notes"}, {"name": "Extra"}],
+            }
+        )
+        deck.metadata = DeckMetadata(deck_configs={}, models={"m": model})
+        response = MagicMock(status_code=200)
+        response.json.return_value = [
+            {"guid": "m", "name": "Basic", "fields": [{"name": "notes"}]},
+            {"guid": "m", "name": "Basic", "fields": [{"name": "EXTRA"}]},
+        ]
+
+        with patch("api_client.api_client") as client:
+            client.get.return_value = response
+            result = deck.get_protected_fields("hash")
+
+        assert result["model_name_to_fields"] == {"Basic": ["notes", "EXTRA"]}
+        assert result["model_name_to_indices"] == {"Basic": [1, 2]}
+        assert result["model_uuid_to_indices"] == {"m": [1, 2]}

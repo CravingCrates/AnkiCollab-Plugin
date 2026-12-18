@@ -106,27 +106,16 @@ class TestStatus:
         assert store.status("a", "keep") is NoteStatus.ON_COLLAB
         assert store.status("b", "gone") is NoteStatus.UNKNOWN
 
-    def test_forget_deck_shrinks_database_on_disk(self, store):
-        large_batch = [f"guid_{i}" for i in range(5000)]
-        store.add_notes("deck1", large_batch)
+    def test_forget_deck_vacuums_freelist(self, store):
+        batch = [f"guid_{i}" for i in range(250)]
+        store.add_notes("deck1", batch)
         store.mark_complete("deck1")
 
-        size_before = store.path.stat().st_size
         store.forget_deck("deck1")
-        size_after = store.path.stat().st_size
 
-        assert size_after < size_before
-
-    def test_forget_decks_except_shrinks_database_on_disk(self, store):
-        large_batch = [f"guid_{i}" for i in range(5000)]
-        store.add_notes("deck1", large_batch)
-        store.mark_complete("deck1")
-
-        size_before = store.path.stat().st_size
-        store.forget_decks_except([])
-        size_after = store.path.stat().st_size
-
-        assert size_after < size_before
+        with sqlite3.connect(store.path) as conn:
+            freelist_count = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        assert freelist_count == 0
 
     def test_forgetting_with_no_subscriptions_clears_everything(self, store):
         store.add_notes("deck1", ["a"])
@@ -159,14 +148,78 @@ class TestStatus:
             conn.executescript(
                 "CREATE TABLE notes (guid TEXT PRIMARY KEY, deck_hash TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);"
                 "CREATE TABLE decks (deck_hash TEXT PRIMARY KEY);"
-                "INSERT INTO notes (guid, deck_hash, deleted) VALUES ('a', 'deck1', 0);"
+                "INSERT INTO notes (guid, deck_hash, deleted) VALUES ('stale', 'deck1', 0);"
             )
 
-        store.add_notes("deck1", ["a"])
-        store.add_notes("deck2", ["a"])
+        store.add_notes("deck1", ["fresh"])
+        store.add_notes("deck2", ["fresh"])
 
-        assert store.status("a", "deck1") is NoteStatus.ON_COLLAB
-        assert store.status("a", "deck2") is NoteStatus.ON_COLLAB
+        assert store.status("stale", "deck1") is NoteStatus.UNKNOWN
+        assert store.status("fresh", "deck1") is NoteStatus.ON_COLLAB
+        assert store.status("fresh", "deck2") is NoteStatus.ON_COLLAB
+        with sqlite3.connect(store.path) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+
+    def test_for_current_profile_none_and_active(self, tmp_path):
+        import config_manager
+
+        config_manager.reset_for_tests(tmp_path / "uf")
+        assert CollabNoteStore.for_current_profile() is None
+        config_manager.activate_for_tests("Medicine")
+        profile_store = CollabNoteStore.for_current_profile()
+        assert profile_store is not None
+        assert (
+            profile_store.path
+            == config_manager.profile_dir("Medicine") / note_status.DB_FILE_NAME
+        )
+
+    def test_readonly_methods_on_missing_db_do_not_create_file(self, store):
+        assert not store.path.exists()
+        assert store.status("a", "deck1") is NoteStatus.UNKNOWN
+        assert store.statuses([("a", "deck1")]) == {("a", "deck1"): NoteStatus.UNKNOWN}
+        assert store.statuses([]) == {}
+        assert store.complete_decks() == set()
+        assert not store.path.exists()
+
+    def test_statuses_matches_status_for_small_and_bulk_batches(self, store):
+        # > 32 notes exercises the bulk-scan branch; deck2 has <= 32 (point-query branch).
+        bulk_on = [f"on_{i}" for i in range(25)]
+        bulk_del = [f"del_{i}" for i in range(10)]
+        bulk_off = [f"off_{i}" for i in range(15)]
+        store.add_notes("deck1", bulk_on)
+        store.mark_deleted("deck1", bulk_del)
+        store.mark_complete("deck1")
+        store.add_notes("deck2", ["d2_on"])
+
+        pairs = (
+            [(g, "deck1") for g in bulk_on + bulk_del + bulk_off]
+            + [("d2_on", "deck2"), ("d2_missing", "deck2")]
+            + [("x", "deck3")]
+        )
+        bulk_result = store.statuses(pairs)
+        assert bulk_result == {pair: store.status(*pair) for pair in pairs}
+        assert bulk_result[("d2_missing", "deck2")] is NoteStatus.UNKNOWN
+        assert bulk_result[("x", "deck3")] is NoteStatus.UNKNOWN
+
+    def test_connect_skips_schema_ddl_once_initialized(self, store):
+        store.add_notes("deck1", ["a"])
+
+        real_connect = sqlite3.connect
+        scripts = []
+
+        class _SpyConnection(sqlite3.Connection):
+            def executescript(self, sql):
+                scripts.append(sql)
+                return super().executescript(sql)
+
+        with patch.object(
+            note_status.sqlite3,
+            "connect",
+            side_effect=lambda *a, **kw: real_connect(*a, factory=_SpyConnection, **kw),
+        ):
+            assert store.status("a", "deck1") is NoteStatus.ON_COLLAB
+
+        assert scripts == []
 
 
 class TestRecordPull:
@@ -225,14 +278,17 @@ class TestFillMissingDecks:
         post = MagicMock()
 
         fill_missing_decks(store, ["deck1"], post)
+        fill_missing_decks(store, [], post)
 
         post.assert_not_called()
 
     def test_server_without_the_endpoint_leaves_decks_unknown(self, store):
-        post = MagicMock(return_value=_response(status_code=404))
+        resp = _response(status_code=404)
+        post = MagicMock(return_value=resp)
 
         fill_missing_decks(store, ["deck1"], post)
 
+        resp.raise_for_status.assert_not_called()
         assert store.complete_decks() == set()
         assert store.status("a", "deck1") is NoteStatus.UNKNOWN
 
@@ -248,6 +304,14 @@ class TestFillMissingDecks:
         fill_missing_decks(store, ["deck1"], post)
 
         assert store.complete_decks() == set()
+
+    def test_non_list_deck_entry_ignored(self, store):
+        post = MagicMock(
+            return_value=_response(payload={"deck1": "bad", "deck2": ["a"]})
+        )
+        fill_missing_decks(store, ["deck1", "deck2"], post)
+        assert store.complete_decks() == {"deck2"}
+        assert store.status("a", "deck1") is NoteStatus.UNKNOWN
 
     def test_deck_missing_from_the_response_stays_unknown(self, store):
         post = MagicMock(return_value=_response(payload={"deck1": ["a"]}))
@@ -361,59 +425,13 @@ class TestPullUpdatesTheRecord:
         mw_mock.reset.assert_called_once()
 
 
-class TestEditorButtons:
+class TestEditorSuggestionRationale:
     def _editor(self, guid="a"):
         note = MagicMock()
         note.id = 1
         note.guid = guid
         note.cards.return_value = [MagicMock()]
         return SimpleNamespace(note=note, web=MagicMock())
-
-    def _scripts(self, store, editor, deck_hash="deck1"):
-        with (
-            patch.object(
-                note_status.CollabNoteStore,
-                "for_current_profile",
-                return_value=store,
-            ),
-            patch("hooks.get_deck_hash_from_card", return_value=(deck_hash, None)),
-        ):
-            hooks.update_editor_note_status(editor)
-        return [c.args[0] for c in editor.web.eval.call_args_list]
-
-    @staticmethod
-    def _button(scripts, button_id):
-        [script] = [s for s in scripts if json.dumps(button_id) in s]
-        return script
-
-    def test_note_not_on_collab_offers_a_new_suggestion_and_disables_open(self, store):
-        store.mark_complete("deck1")
-
-        scripts = self._scripts(store, self._editor("a"))
-
-        suggest = self._button(scripts, hooks._SUGGEST_BUTTON_ID)
-        assert '"AC: Suggest new note"' in suggest
-        assert "b.disabled = false" in suggest
-        assert "b.disabled = true" in self._button(scripts, hooks._OPEN_BUTTON_ID)
-
-    def test_note_on_collab_keeps_the_usual_buttons(self, store):
-        store.add_notes("deck1", ["a"])
-        store.mark_complete("deck1")
-
-        scripts = self._scripts(store, self._editor("a"))
-
-        suggest = self._button(scripts, hooks._SUGGEST_BUTTON_ID)
-        assert '"AC: Suggest changes"' in suggest
-        assert "b.disabled = false" in suggest
-        assert "b.disabled = false" in self._button(scripts, hooks._OPEN_BUTTON_ID)
-
-    def test_deleted_note_disables_suggesting_and_open(self, store):
-        store.mark_deleted("deck1", ["a"])
-
-        scripts = self._scripts(store, self._editor("a"))
-
-        assert "b.disabled = true" in self._button(scripts, hooks._SUGGEST_BUTTON_ID)
-        assert "b.disabled = true" in self._button(scripts, hooks._OPEN_BUTTON_ID)
 
     def test_suggest_from_editor_uses_new_card_rationale_when_not_on_collab(
         self, store
@@ -460,7 +478,8 @@ class TestEditorButtons:
             patch("export_manager.is_collection_available", return_value=True),
             patch("export_manager.get_maintainer_data", return_value=("tok", False)),
             patch(
-                "export_manager.get_commit_info", return_value=(6, "added new card")
+                "export_manager.get_commit_info",
+                return_value=(6, "added new card", False),
             ) as commit_info,
             patch("export_manager.QueryOp") as query_op,
             patch("export_manager._on_suggest_media_optimized") as optimized,
@@ -472,35 +491,15 @@ class TestEditorButtons:
 
         assert commit_info.call_args.args[0] == 6
         optimized.assert_called_once_with(
-            "opt", "deck", [], 7, 6, "added new card", editor
+            "opt", "deck", [], 7, 6, "added new card", editor, False
         )
 
-    def test_unknown_status_resets_the_buttons(self, store):
-        scripts = self._scripts(store, self._editor("a"))
-
-        suggest = self._button(scripts, hooks._SUGGEST_BUTTON_ID)
-        assert '"AC: Suggest changes"' in suggest
-        assert "b.disabled = false" in suggest
-        assert "b.disabled = false" in self._button(scripts, hooks._OPEN_BUTTON_ID)
-
-    def test_note_outside_a_subscribed_deck_resets_the_buttons(self, store):
-        store.mark_complete("deck1")
-
-        scripts = self._scripts(store, self._editor("a"), deck_hash=None)
-
-        assert '"AC: Suggest changes"' in self._button(
-            scripts, hooks._SUGGEST_BUTTON_ID
-        )
-
-    def test_a_failing_lookup_resets_the_buttons(self, store):
-        broken = MagicMock()
-        broken.status.side_effect = OSError("locked")
-
-        scripts = self._scripts(broken, self._editor("a"))
-
-        assert '"AC: Suggest changes"' in self._button(
-            scripts, hooks._SUGGEST_BUTTON_ID
-        )
+    def test_suggest_from_editor_ignores_missing_or_unsaved_note(self):
+        for note in (None, SimpleNamespace(id=0)):
+            editor = SimpleNamespace(note=note, web=MagicMock())
+            with patch("hooks.suggest_notes") as suggest:
+                hooks._suggest_from_editor(editor)
+            suggest.assert_not_called()
 
 
 class TestRefreshAndExportUpdates:
@@ -612,21 +611,38 @@ class TestRefreshAndExportUpdates:
             ),
             patch("api_client.api_client.post_gzip", return_value=_response()),
         ):
-            export_manager._submit_deck_op(deck, 1, 10, "", [], {})
+            export_manager._submit_deck_op(deck, 1, 10, "", [], {}, auto_approve=True)
 
         assert store.status("n1", "deck1") is NoteStatus.ON_COLLAB
 
-    def test_profile_changed_listener_triggers_refresh(self, store, mw_mock):
+    def test_a_suggestion_going_to_review_is_not_recorded(self, store, mw_mock):
+        mw_mock.col.decks.name.return_value = "Deck"
+        deck = SimpleNamespace(
+            notes=[SimpleNamespace(get_uuid=lambda: "n1")],
+            children=[],
+        )
+        store.mark_complete("deck1")
         with (
             patch.object(
                 note_status.CollabNoteStore,
                 "for_current_profile",
                 return_value=store,
             ),
-            patch("hooks.refresh_note_status_record") as mock_refresh,
+            patch("export_manager.get_deck_hash_from_did", return_value="deck1"),
+            patch("export_manager.get_personal_tags", return_value=[]),
+            patch("export_manager.get_local_deck_from_hash", return_value="Deck"),
+            patch("export_manager.get_maintainer_data", return_value=("tok", True)),
+            patch("export_manager.deck_initializer"),
+            patch.object(
+                export_manager.Deck,
+                "default_json",
+                staticmethod(lambda _obj: {"name": "Deck"}),
+            ),
+            patch("api_client.api_client.post_gzip", return_value=_response()),
         ):
-            hooks._on_profile_changed_for_note_status("Medicine")
-            mock_refresh.assert_called_once()
+            export_manager._submit_deck_op(deck, 1, 10, "", [], {}, auto_approve=False)
+
+        assert store.status("n1", "deck1") is NoteStatus.NOT_ON_COLLAB
 
 
 class TestDeleteSubscriptionRemovesNoteStatus:

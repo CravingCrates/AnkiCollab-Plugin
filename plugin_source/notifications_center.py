@@ -38,6 +38,11 @@ from .utils import get_logger
 logger = get_logger("ankicollab.notifications")
 
 
+_INDEX_HTML_PATH = os.path.realpath(
+    os.path.join(os.path.dirname(__file__), "notifications_webview", "index.html")
+)
+
+
 if QWebEnginePage is not None:
 
     class _NotificationPage(QWebEnginePage):
@@ -52,7 +57,11 @@ if QWebEnginePage is not None:
             if url.scheme() == "ankicollab-open-guid":
                 self._dialog._handle_open_guid(url)
                 return False
-            return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+            if url.scheme() == "file":
+                local_file = url.toLocalFile()
+                if local_file and os.path.realpath(local_file) == _INDEX_HTML_PATH:
+                    return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+            return False
 
 else:
     _NotificationPage = None
@@ -117,7 +126,12 @@ class _CenterFetchThread(QThread):
         commit_ids: List[int] = []
         for item in history_payload.get("items", [])[:20]:
             commit_id = item.get("commit_id")
-            if isinstance(commit_id, int) and commit_id not in commit_ids:
+            if (
+                isinstance(commit_id, int)
+                and not isinstance(commit_id, bool)
+                and commit_id > 0
+                and commit_id not in commit_ids
+            ):
                 commit_ids.append(commit_id)
 
         for commit_id in commit_ids:
@@ -262,7 +276,11 @@ class NotificationCenterManager:
         for group in unread_payload.get("groups", []):
             for item in group.get("notifications", []):
                 note_id = item.get("id")
-                if isinstance(note_id, int):
+                if (
+                    isinstance(note_id, int)
+                    and not isinstance(note_id, bool)
+                    and note_id > 0
+                ):
                     all_ids.append(note_id)
 
         if all_ids:

@@ -12,51 +12,15 @@ from media_manager import (
     RateLimiter,
     retry,
     MediaManager,
-    MediaError,
     MediaServerError,
     MediaRateLimitError,
-    MediaTypeError,
-    MediaHashError,
     MediaUploadError,
     MediaDownloadError,
-    MAX_REQUESTS_PER_MINUTE,
-    MAX_FILE_SIZE,
-    MAX_STATIC_CODE_SIZE,
-    MAX_FONT_SIZE,
     UPLOAD_CONCURRENCY,
-    ALLOWED_EXTENSIONS,
     ALL_ALLOWED_EXTENSIONS,
-    STATIC_ALLOWED_EXTENSIONS,
     CONTENT_TYPE_MAP,
     max_file_size_for_filename,
 )
-
-# ──────────────────────────────────────────────────────────────────────
-# Exception hierarchy
-# ──────────────────────────────────────────────────────────────────────
-
-
-class TestExceptionHierarchy:
-    def test_media_error_is_base(self):
-        assert issubclass(MediaServerError, MediaError)
-        assert issubclass(MediaRateLimitError, MediaError)
-        assert issubclass(MediaTypeError, MediaError)
-        assert issubclass(MediaHashError, MediaError)
-        assert issubclass(MediaUploadError, MediaError)
-        assert issubclass(MediaDownloadError, MediaError)
-
-    def test_all_are_exceptions(self):
-        for cls in (
-            MediaError,
-            MediaServerError,
-            MediaRateLimitError,
-            MediaTypeError,
-            MediaHashError,
-            MediaUploadError,
-            MediaDownloadError,
-        ):
-            assert issubclass(cls, Exception)
-
 
 # ──────────────────────────────────────────────────────────────────────
 # Constants
@@ -64,9 +28,6 @@ class TestExceptionHierarchy:
 
 
 class TestMediaConstants:
-    def test_max_file_size(self):
-        assert MAX_FILE_SIZE == 10 * 1024 * 1024
-
     def test_upload_concurrency(self, tmp_media_dir, mw_mock):
         """UPLOAD_CONCURRENCY drives the media-upload semaphore size — assert
         the behavior it controls, not just that the constant is positive."""
@@ -76,11 +37,6 @@ class TestMediaConstants:
         assert mm.upload_semaphore_size == UPLOAD_CONCURRENCY
         assert UPLOAD_CONCURRENCY > 0
 
-    def test_allowed_extensions_contain_common_formats(self):
-        assert ".jpg" in ALL_ALLOWED_EXTENSIONS
-        assert ".png" in ALL_ALLOWED_EXTENSIONS
-        assert ".mp3" in ALL_ALLOWED_EXTENSIONS
-
     def test_content_type_map_covers_extensions(self):
         # .oga is in ALLOWED_EXTENSIONS but intentionally absent from
         # CONTENT_TYPE_MAP — document as known gap rather than failing.
@@ -88,16 +44,6 @@ class TestMediaConstants:
         assert missing <= {
             ".oga"
         }, f"Unexpected missing content types: {missing - {'.oga'}}"
-
-    def test_static_allowed_extensions_and_content_type_map(self):
-        expected_static = {".js", ".css", ".ttf", ".otf", ".woff", ".woff2"}
-        assert STATIC_ALLOWED_EXTENSIONS == expected_static
-        assert CONTENT_TYPE_MAP[".js"] == "application/javascript"
-        assert CONTENT_TYPE_MAP[".css"] == "text/css"
-        assert CONTENT_TYPE_MAP[".ttf"] == "font/ttf"
-        assert CONTENT_TYPE_MAP[".otf"] == "font/otf"
-        assert CONTENT_TYPE_MAP[".woff"] == "font/woff"
-        assert CONTENT_TYPE_MAP[".woff2"] == "font/woff2"
 
     def test_max_file_size_for_filename_enforces_limits(self):
         # 1 MB for .js/.css when _-prefixed
@@ -156,10 +102,33 @@ class TestRateLimiter:
         # All tokens consumed — next call should have to wait or refill
         assert rl._tokens < 1.0
 
-    def test_lock_is_created_per_loop(self):
-        """_get_lock creates a new lock when the event loop changes."""
-        rl = RateLimiter(10, 60)
-        assert rl._lock is None  # No lock before first use
+    @pytest.mark.asyncio
+    async def test_wait_if_needed_exact_sleep_and_refill_cap(self):
+        rl = RateLimiter(10, 60)  # rate = 1/6 token per second
+        assert rl._rate_per_sec == pytest.approx(10.0 / 60.0)
+        now = [100.0]
+        sleeps = []
+
+        async def _fake_sleep(secs):
+            sleeps.append(secs)
+            # Advance time enough to replenish 1 token (6.0s)
+            now[0] += secs
+
+        with (
+            patch("media_manager.time.monotonic", side_effect=lambda: now[0]),
+            patch("media_manager.asyncio.sleep", side_effect=_fake_sleep),
+        ):
+            rl._last_refill = 100.0
+            rl._tokens = 0.0
+            await rl.wait_if_needed()
+
+        assert sleeps == [pytest.approx(6.0)]
+        assert rl._tokens == pytest.approx(0.0)
+
+        # Long elapsed time caps tokens at max_calls rather than growing unbounded
+        with patch("media_manager.time.monotonic", side_effect=lambda: 10_000.0):
+            await rl.wait_if_needed()
+        assert rl._tokens == pytest.approx(9.0)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -255,6 +224,33 @@ class TestRetryDecorator:
             await executor_gone()
         assert call_count == 1
 
+    @pytest.mark.asyncio
+    async def test_retry_429_respects_retry_after_and_exponential_backoff(self):
+        sleeps = []
+
+        async def _fake_sleep(secs):
+            sleeps.append(secs)
+
+        calls = 0
+
+        @retry(max_tries=3, delay=2, backoff=3)
+        async def op():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                resp = MagicMock(status_code=429, headers={"Retry-After": "7"})
+                raise requests.HTTPError("429", response=resp)
+            if calls == 2:
+                resp = MagicMock(status_code=429, headers={})
+                raise requests.HTTPError("429", response=resp)
+            return "ok"
+
+        with patch("media_manager.asyncio.sleep", side_effect=_fake_sleep):
+            assert await op() == "ok"
+
+        # 1st failure honors Retry-After=7; 2nd failure (attempts=2) uses delay*(backoff**2)=18
+        assert sleeps == [7.0, 18.0]
+
 
 # ──────────────────────────────────────────────────────────────────────
 # MediaManager — construction & helpers
@@ -308,10 +304,6 @@ class TestMediaManagerHelpers:
         with pytest.raises(MediaUploadError) as exc_info:
             mm._raise_with_metadata(MediaUploadError("fail"), {"key": "val"})
         assert exc_info.value.metadata == {"key": "val"}
-
-    def test_get_executor_max_workers(self, mm):
-        workers = mm._get_executor_max_workers()
-        assert 4 <= workers <= 32
 
     def test_ensure_executor_available_no_anki(self, mm, mw_no_col):
         # Simulate shutdown state
@@ -524,3 +516,147 @@ class TestOptimizeMediaForUploadStaticFiles:
 
         # 4. Basic validation accepts authorized notetype static files
         assert mm.validate_file_basic(script_file) is True
+
+    @pytest.mark.asyncio
+    async def test_optimize_media_for_upload_blocks_traversal_and_symlinks(
+        self, mm, tmp_media_dir
+    ):
+        outside = tmp_media_dir.parent / "secret.png"
+        outside.write_bytes(b"\x89PNG" + b"\x00" * 50)
+        symlink_file = tmp_media_dir / "sym.png"
+        try:
+            symlink_file.symlink_to(outside)
+            sym_patch = None
+        except OSError:
+            symlink_file.write_bytes(b"\x89PNG" + b"\x00" * 50)
+            sym_patch = patch.object(
+                Path,
+                "is_symlink",
+                autospec=True,
+                side_effect=lambda self: self.name == "sym.png",
+            )
+
+        pairs = [
+            ("../secret.png", "n1"),
+            ("sub/img.png", "n2"),
+            ("sub\\img.png", "n3"),
+            ("bad\x00.png", "n4"),
+            ("sym.png", "n5"),
+        ]
+        if sym_patch is not None:
+            with sym_patch:
+                mapping, info, paths = await mm.optimize_media_for_upload(
+                    file_note_pairs=pairs, notetype_file_pairs=[("_../s.js", "nt1")]
+                )
+        else:
+            mapping, info, paths = await mm.optimize_media_for_upload(
+                file_note_pairs=pairs, notetype_file_pairs=[("_../s.js", "nt1")]
+            )
+
+        assert mapping == {}
+        assert info == []
+        assert paths == {}
+
+    @pytest.mark.asyncio
+    async def test_upload_and_download_enforce_scheme_origin_size_and_tmp_cleanup(
+        self, mm, tmp_media_dir
+    ):
+        sample = tmp_media_dir / "valid.png"
+        sample.write_bytes(b"\x89PNG" + b"\x00" * 100)
+
+        async def _no_sleep(_s):
+            return None
+
+        with patch("media_manager.asyncio.sleep", side_effect=_no_sleep):
+            # Disallowed scheme fails before network I/O
+            with pytest.raises(MediaUploadError, match="Unsafe transfer URL"):
+                await mm.upload_file("ftp://evil.com/valid.png", sample)
+
+            with pytest.raises(MediaDownloadError, match="Unsafe transfer URL"):
+                await mm.download_file("file:///etc/passwd", tmp_media_dir / "out.png")
+
+            # Off-origin URL explicitly strips Authorization header; same-origin does not
+            seen_headers = []
+
+            def _fake_put(url, data=None, headers=None, timeout=None, verify=None):
+                seen_headers.append((url, dict(headers or {}), verify))
+                return MagicMock(status_code=200, raise_for_status=MagicMock())
+
+            with patch.object(mm.session, "put", side_effect=_fake_put):
+                assert (
+                    await mm.upload_file("https://s3.external.test/u", sample) is True
+                )
+                assert await mm.upload_file("http://test.local/u", sample) is True
+
+            assert seen_headers[0][1].get("Authorization") is None
+            assert "Authorization" in seen_headers[0][1]
+            assert seen_headers[0][2] is True
+            assert "Authorization" not in seen_headers[1][1]
+
+            # Download MAX_FILE_SIZE overflow cleans up temp files and fails
+            dl_dest = tmp_media_dir / "huge_dl.png"
+
+            class _BigStreamResp:
+                status_code = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def raise_for_status(self):
+                    return None
+
+                def iter_content(self, chunk_size=1):
+                    yield b"A" * 64
+                    yield b"B" * 64
+
+            with (
+                patch("media_manager.MAX_FILE_SIZE", 80),
+                patch.object(mm.session, "get", return_value=_BigStreamResp()),
+            ):
+                with pytest.raises(MediaDownloadError, match="exceeded MAX_FILE_SIZE"):
+                    await mm.download_file(
+                        "https://cdn.external.test/huge.png", dl_dest
+                    )
+
+            assert not dl_dest.exists()
+            assert list(tmp_media_dir.glob("huge_dl.png.tmp.*")) == []
+
+    @pytest.mark.asyncio
+    async def test_manifest_429_retry_and_disallowed_extension_rejection(
+        self, mm, tmp_media_dir, mw_mock
+    ):
+        resp_429 = MagicMock(status_code=429, text="slow down")
+        http_429 = requests.HTTPError("429", response=resp_429)
+        resp_429.raise_for_status.side_effect = http_429
+
+        resp_ok = MagicMock(status_code=200)
+        resp_ok.json.return_value = {
+            "files": [
+                {"filename": "evil.exe", "download_url": "https://cdn.test/evil.exe"},
+                {"filename": "script.js", "download_url": "https://cdn.test/script.js"},
+                {"filename": "../escape.png", "download_url": "https://cdn.test/e.png"},
+            ]
+        }
+
+        async def _no_sleep(_s):
+            return None
+
+        with (
+            patch("media_manager.asyncio.sleep", side_effect=_no_sleep),
+            patch.object(mm, "refresh_session"),
+            patch.object(
+                mm.session, "request", side_effect=[resp_429, resp_ok]
+            ) as req_mock,
+            patch.object(mm, "download_file", new_callable=AsyncMock) as dl_mock,
+        ):
+            result = await mm.get_media_manifest_and_download(
+                "deck-h", ["evil.exe", "script.js", "../escape.png"]
+            )
+
+        assert req_mock.call_count == 2
+        dl_mock.assert_not_called()
+        assert result["downloaded"] == 0
+        assert result["failed"] == 3

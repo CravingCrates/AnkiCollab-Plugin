@@ -65,9 +65,11 @@ class TestExportWorkflow:
         )
         return parent_did, child_did
 
-    def test_hierarchy_and_note_guids_survive(
+    def test_personal_tags_stripped_before_serialization(
         self, realistic_collection, fake_anki_note_class
     ):
+        """Personal/protected tags must be excluded from the exported payload, while
+        hierarchy, note fields, model UUIDs, and ordinary/protect tags survive."""
         col = realistic_collection
         self._seed(col)
         deck = deck_initializer.from_collection(col, "Parent")
@@ -75,40 +77,16 @@ class TestExportWorkflow:
         assert deck is not None
         assert deck.anki_dict["name"] == "Parent"
         assert len(deck.children) == 1
-        # Child's raw deck dict keeps the full path; flatten() reduces it.
         assert deck.children[0].anki_dict["name"] == "Parent::Child"
         assert deck.children[0].flatten()["name"] == "Child"
-
-        parent_guids = {n.get_uuid() for n in deck.notes}
-        assert "note-a" in parent_guids
-        child_guids = {n.get_uuid() for n in deck.children[0].notes}
-        assert {"note-b", "note-c"} <= child_guids
-
-    def test_field_values_preserved(self, realistic_collection, fake_anki_note_class):
-        col = realistic_collection
-        self._seed(col)
-        deck = deck_initializer.from_collection(col, "Parent")
-
-        note_a = next(n for n in deck.notes if n.get_uuid() == "note-a")
-        assert note_a.anki_object.fields == ["Front A", "Back A"]
-
-    def test_note_model_uuids_in_metadata(
-        self, realistic_collection, fake_anki_note_class
-    ):
-        col = realistic_collection
-        self._seed(col)
-        deck = deck_initializer.from_collection(col, "Parent")
-
         assert "model-basic" in deck.metadata.models
         assert "model-cloze" in deck.metadata.models
-
-    def test_personal_tags_stripped_before_serialization(
-        self, realistic_collection, fake_anki_note_class
-    ):
-        """Personal/protected tags must be excluded from the exported payload."""
-        col = realistic_collection
-        self._seed(col)
-        deck = deck_initializer.from_collection(col, "Parent")
+        assert next(
+            n for n in deck.notes if n.get_uuid() == "note-a"
+        ).anki_object.fields == [
+            "Front A",
+            "Back A",
+        ]
 
         # The real export step that strips personal tags before sending
         deck_initializer.remove_tags_from_notes(deck, [PERSONAL, PERSONAL_PREFIX])
@@ -116,9 +94,12 @@ class TestExportWorkflow:
         for note in deck.notes:
             assert PERSONAL not in note.anki_object.tags
             assert PERSONAL_PREFIX not in note.anki_object.tags
-        # Ordinary tags survive
+        # Ordinary tags survive; protect tag was not in removal list
         note_a = next(n for n in deck.notes if n.get_uuid() == "note-a")
         assert "tag1" in note_a.anki_object.tags
+        assert f"{PROTECT_PREFIX}::Front" in note_a.anki_object.tags
+        child_guids = {n.get_uuid() for n in deck.children[0].notes}
+        assert {"note-b", "note-c"} <= child_guids
 
     def test_note_with_cards_in_two_decks_is_exported_once(
         self, realistic_collection, fake_anki_note_class
@@ -188,9 +169,15 @@ class TestExportWorkflow:
         col = realistic_collection
         self._seed(col)
         (col.media_dir / "pic.png").write_bytes(b"x" * 100)
-        col.media.files_in_str.return_value = ["pic.png"]
+        (col.media_dir / "missing.png").write_bytes(b"y" * 100)
+        col.media.files_in_str.side_effect = lambda _mid, s: (
+            ["pic.png", "../evil.png"]
+            if "Back A" in s
+            else ["secret.png"] if "Front A" in s else []
+        )
 
         deck = deck_initializer.from_collection(col, "Parent")
-        # get_media_file_note_map returns (filename, note_guid) pairs
         pairs = deck.get_media_file_note_map({"model_name_to_indices": {}})
         assert ("pic.png", "note-a") in pairs
+        assert ("secret.png", "note-a") not in pairs
+        assert ("../evil.png", "note-a") not in pairs

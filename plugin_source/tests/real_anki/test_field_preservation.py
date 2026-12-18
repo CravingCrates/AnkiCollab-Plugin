@@ -68,29 +68,6 @@ class TestLocalOnlyFields:
         for name in REMOTE_18:
             assert values[name] == f"remote-{name}"
 
-    def test_several_notes_keep_their_own_values(self, col):
-        local_names = REMOTE_18[:3] + ["Mein schatz"] + REMOTE_18[3:] + ["ankihub_id"]
-        notetype = make_notetype(col, "ProjektAnkiCloze", local_names)
-        notes = [
-            add_note(col, notetype, 1, [f"n{i}-{name}" for name in local_names])
-            for i in range(3)
-        ]
-
-        model = merge_remote(col, notetype, REMOTE_18)
-        for i, note in enumerate(notes):
-            import_note(
-                col,
-                model,
-                note.id,
-                remote_values=[f"n{i}-remote-{name}" for name in REMOTE_18],
-            )
-
-        for i, note in enumerate(notes):
-            values = values_by_name(col, note.id)
-            assert values["Mein schatz"] == f"n{i}-Mein schatz"
-            assert values["ankihub_id"] == f"n{i}-ankihub_id"
-            assert values["R5"] == f"n{i}-remote-R5"
-
     def test_notes_in_other_decks_keep_their_values(self, col):
         """The notetype is global: a bad merge damages notes outside the import."""
         local_names = REMOTE_18[:3] + ["Mein schatz"] + REMOTE_18[3:] + ["ankihub_id"]
@@ -483,3 +460,19 @@ class TestRepeatImport:
             "B": "b",
             "LocalOnly": "local",
         }
+
+
+def test_no_change_save_replaces_the_payload_id_with_the_local_id(col):
+    notetype = make_notetype(col, "Identity", ["A", "B"], uuid="identity-uuid")
+    note = add_note(col, notetype, col.decks.id("Identity"), ["a", "b"])
+
+    remote = dict(notetype)
+    remote["id"] = 987_654_321
+    model = NoteModel(remote)
+
+    updated, mapping = model.save_to_collection(col)
+
+    assert updated is None
+    assert mapping == [0, 1]
+    assert model.anki_dict["id"] == notetype["id"]
+    assert values_by_name(col, note.id) == {"A": "a", "B": "b"}

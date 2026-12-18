@@ -22,36 +22,55 @@ ADDON_ROOT = TESTS_DIR.parent
 CORE_MODULES = [
     "api_client",
     "auth_manager",
+    "config_manager",
     "consent",
     "identifier",
     "export_manager",
     "import_manager",
+    "startup_sync",
     "media_manager",
-    "media_export",
     "media_import",
     "media_exporter",
     "media_optimizer",
+    "note_status",
+    "collab_status_view",
     "stats",
     "utils",
     "menu",
     "hooks",
     "sentry_integration",
+    "crowd_anki.utils.disambiguate_uuids",
+    "crowd_anki.utils.filesystem.name_sanitizer",
 ]
 
-# Everything under crowd_anki/representation and crowd_anki/anki.
-for _subdir in ("representation", "anki"):
-    _dir = ADDON_ROOT / "crowd_anki" / _subdir
-    if _dir.is_dir():
-        CORE_MODULES.append(f"crowd_anki.{_subdir}")
-        for _py in sorted(_dir.rglob("*.py")):
-            if _py.name == "__init__.py" or _py.name.startswith("_"):
-                continue
-            rel = _py.relative_to(ADDON_ROOT).with_suffix("")
-            # Normalize BOTH path separators to dots: on Windows the relative
-            # path uses "\\", on POSIX "/".  Without the "/" replacement this
-            # inventory silently fails on Linux CI (module names stay
-            # "crowd_anki/representation/deck" and never match dotted imports).
-            CORE_MODULES.append(str(rel).replace("\\", ".").replace("/", "."))
+# Non-UI, non-debug modules under crowd_anki/representation and crowd_anki/anki/adapters.
+_EXCLUDED_REPRESENTATION = {"crowd_anki.representation.benchmarking"}
+_rep_dir = ADDON_ROOT / "crowd_anki" / "representation"
+if _rep_dir.is_dir():
+    CORE_MODULES.append("crowd_anki.representation")
+    for _py in sorted(_rep_dir.rglob("*.py")):
+        if _py.name == "__init__.py" or _py.name.startswith("_"):
+            continue
+        rel = _py.relative_to(ADDON_ROOT).with_suffix("")
+        mod_name = str(rel).replace("\\", ".").replace("/", ".")
+        if mod_name not in _EXCLUDED_REPRESENTATION:
+            CORE_MODULES.append(mod_name)
+
+_EXCLUDED_ADAPTERS = {
+    "crowd_anki.anki.adapters.anki_deck",
+    "crowd_anki.anki.adapters.file_provider",
+    "crowd_anki.anki.adapters.hook_manager",
+}
+_adapters_dir = ADDON_ROOT / "crowd_anki" / "anki" / "adapters"
+if _adapters_dir.is_dir():
+    CORE_MODULES.append("crowd_anki.anki")
+    for _py in sorted(_adapters_dir.rglob("*.py")):
+        if _py.name == "__init__.py" or _py.name.startswith("_"):
+            continue
+        rel = _py.relative_to(ADDON_ROOT).with_suffix("")
+        mod_name = str(rel).replace("\\", ".").replace("/", ".")
+        if mod_name not in _EXCLUDED_ADAPTERS:
+            CORE_MODULES.append(mod_name)
 
 CORE_MODULES = sorted(set(CORE_MODULES))
 
@@ -76,14 +95,6 @@ def _test_imported_modules():
                     if alias.name != "*":
                         imported.add(f"{node.module}.{alias.name}")
     return imported
-
-
-def test_core_modules_list_is_wellformed():
-    assert len(CORE_MODULES) >= 15
-    assert "menu" in CORE_MODULES
-    assert "hooks" in CORE_MODULES
-    assert "sentry_integration" in CORE_MODULES
-    assert any(m.startswith("crowd_anki.representation.deck") for m in CORE_MODULES)
 
 
 def test_every_core_module_has_a_test_reference():

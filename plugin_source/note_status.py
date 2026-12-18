@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import closing
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Iterator, List, Optional, Set
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from . import config_manager
 from .utils import get_logger
@@ -67,14 +67,18 @@ class CollabNoteStore:
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=10)
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version != _SCHEMA_VERSION:
-            conn.executescript(
-                f"DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS decks; "
-                f"PRAGMA user_version = {_SCHEMA_VERSION};"
-            )
-        conn.executescript(_SCHEMA)
-        return conn
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != _SCHEMA_VERSION:
+                conn.executescript(
+                    "DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS decks; "
+                    f"{_SCHEMA}"
+                    f"PRAGMA user_version = {_SCHEMA_VERSION};"
+                )
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def add_notes(self, deck_hash: str, guids: Iterable[str]) -> None:
         self._upsert(deck_hash, guids, deleted=False)
@@ -101,6 +105,8 @@ class CollabNoteStore:
             )
 
     def complete_decks(self) -> Set[str]:
+        if not self.path.exists():
+            return set()
         with closing(self._connect()) as conn:
             return {row[0] for row in conn.execute("SELECT deck_hash FROM decks")}
 
@@ -128,6 +134,8 @@ class CollabNoteStore:
                 conn.execute("VACUUM")
 
     def status(self, guid: str, deck_hash: str) -> NoteStatus:
+        if not self.path.exists():
+            return NoteStatus.UNKNOWN
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT deleted FROM notes WHERE deck_hash = ? AND guid = ?",
@@ -139,6 +147,73 @@ class CollabNoteStore:
                 "SELECT 1 FROM decks WHERE deck_hash = ?", (deck_hash,)
             ).fetchone()
         return NoteStatus.NOT_ON_COLLAB if complete else NoteStatus.UNKNOWN
+
+    def statuses(
+        self, notes: Iterable[Tuple[str, str]]
+    ) -> Dict[Tuple[str, str], NoteStatus]:
+        """The status of many ``(guid, deck_hash)`` pairs.
+
+        Uses point lookups for small batches per deck and streams each deck's
+        rows once for bulk lookups without materialising unrelated GUIDs.
+        """
+        by_deck: Dict[str, Set[str]] = {}
+        for guid, deck_hash in notes:
+            by_deck.setdefault(deck_hash, set()).add(guid)
+        if not by_deck:
+            return {}
+        if not self.path.exists():
+            return {
+                (guid, deck_hash): NoteStatus.UNKNOWN
+                for deck_hash, guids in by_deck.items()
+                for guid in guids
+            }
+        result: Dict[Tuple[str, str], NoteStatus] = {}
+        with closing(self._connect()) as conn:
+            for deck_hash, guids in by_deck.items():
+                if len(guids) <= 32:
+                    complete: Optional[bool] = None
+                    for guid in guids:
+                        row = conn.execute(
+                            "SELECT deleted FROM notes WHERE deck_hash = ? AND guid = ?",
+                            (deck_hash, guid),
+                        ).fetchone()
+                        if row is not None:
+                            result[(guid, deck_hash)] = (
+                                NoteStatus.DELETED if row[0] else NoteStatus.ON_COLLAB
+                            )
+                        else:
+                            if complete is None:
+                                complete = bool(
+                                    conn.execute(
+                                        "SELECT 1 FROM decks WHERE deck_hash = ?",
+                                        (deck_hash,),
+                                    ).fetchone()
+                                )
+                            result[(guid, deck_hash)] = (
+                                NoteStatus.NOT_ON_COLLAB
+                                if complete
+                                else NoteStatus.UNKNOWN
+                            )
+                else:
+                    is_complete = bool(
+                        conn.execute(
+                            "SELECT 1 FROM decks WHERE deck_hash = ?", (deck_hash,)
+                        ).fetchone()
+                    )
+                    default_status = (
+                        NoteStatus.NOT_ON_COLLAB if is_complete else NoteStatus.UNKNOWN
+                    )
+                    for guid in guids:
+                        result[(guid, deck_hash)] = default_status
+                    for guid, deleted in conn.execute(
+                        "SELECT guid, deleted FROM notes WHERE deck_hash = ?",
+                        (deck_hash,),
+                    ):
+                        if guid in guids:
+                            result[(guid, deck_hash)] = (
+                                NoteStatus.DELETED if deleted else NoteStatus.ON_COLLAB
+                            )
+        return result
 
 
 def _guids_in_deck_json(deck_json: Any) -> Iterator[str]:

@@ -212,6 +212,13 @@ class TestRenameDeck:
         }
         assert Deck._rename_deck("Existing", col) == "Existing (AnkiCollab)_2"
 
+        col.decks._store[3] = {
+            "id": 3,
+            "name": "Existing (AnkiCollab)_2",
+            "crowdanki_uuid": "old3",
+        }
+        assert Deck._rename_deck("Existing", col) == "Existing (AnkiCollab)_3"
+
 
 # ──────────────────────────────────────────────────────────────────────
 # _cleanup_temp_deck

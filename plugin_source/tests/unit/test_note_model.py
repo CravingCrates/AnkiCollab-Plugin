@@ -10,6 +10,8 @@ These verify the core logic that ensures:
 
 import copy
 
+import pytest
+
 from tests.conftest import make_notetype
 
 from crowd_anki.representation.note_model import NoteModel
@@ -81,19 +83,6 @@ class TestNoteModelConstruction:
         assert nm.local_only_field_names == []
         assert nm.local_field_names_before_merge is None
 
-    def test_get_field_names(self, basic_notetype):
-        nm = NoteModel(basic_notetype)
-        assert nm.get_field_names() == ["Front", "Back"]
-
-    def test_get_template_names(self, basic_notetype):
-        nm = NoteModel(basic_notetype)
-        assert nm.get_template_names() == ["Card 1"]
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Field change detection (_fields_need_update)
-# ──────────────────────────────────────────────────────────────────────
-
 
 class TestFieldChangeDetection:
     def _nm(self, notetype):
@@ -137,51 +126,17 @@ class TestFieldChangeDetection:
         new_flds = list(reversed(copy.deepcopy(basic_notetype["flds"])))
         assert nm._fields_need_update(basic_notetype["flds"], new_flds) is True
 
-    def test_font_change_needs_update(self, basic_notetype):
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [("font", "Times New Roman"), ("sticky", True), ("rtl", True), ("size", 32)],
+    )
+    def test_field_metadata_property_changes_need_update(
+        self, basic_notetype, key, value
+    ):
         nm = self._nm(basic_notetype)
         new_flds = copy.deepcopy(basic_notetype["flds"])
-        new_flds[0]["font"] = "Times New Roman"
+        new_flds[0][key] = value
         assert nm._fields_need_update(basic_notetype["flds"], new_flds) is True
-
-
-class TestNotetypeChangeDetection:
-    def test_name_change_needs_update(self, basic_notetype):
-        nm = NoteModel({**basic_notetype, "name": "Remote Basic"})
-        assert nm._detect_changes_needed(basic_notetype, preserve_templates=False)
-
-    def test_css_change_needs_update(self, basic_notetype):
-        remote = copy.deepcopy(basic_notetype)
-        remote["css"] = ".card { color: red; }"
-        nm = NoteModel(remote)
-        assert nm._detect_changes_needed(basic_notetype, preserve_templates=False)
-
-    def test_template_count_change_needs_update(self, basic_notetype):
-        remote = copy.deepcopy(basic_notetype)
-        remote["tmpls"].append(copy.deepcopy(remote["tmpls"][0]))
-        nm = NoteModel(remote)
-        assert nm._detect_changes_needed(basic_notetype, preserve_templates=False)
-
-    def test_template_format_change_needs_update(self, basic_notetype):
-        remote = copy.deepcopy(basic_notetype)
-        remote["tmpls"][0]["qfmt"] = "{{Back}}"
-        nm = NoteModel(remote)
-        assert nm._detect_changes_needed(basic_notetype, preserve_templates=False)
-
-    def test_protected_templates_ignore_css_changes(self, basic_notetype):
-        remote = copy.deepcopy(basic_notetype)
-        remote["css"] = ".card { color: red; }"
-        nm = NoteModel(remote)
-        assert (
-            nm._detect_changes_needed(basic_notetype, preserve_templates=True) is False
-        )
-
-    def test_protected_templates_ignore_template_changes(self, basic_notetype):
-        remote = copy.deepcopy(basic_notetype)
-        remote["tmpls"][0]["qfmt"] = "{{Back}}"
-        nm = NoteModel(remote)
-        assert (
-            nm._detect_changes_needed(basic_notetype, preserve_templates=True) is False
-        )
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -341,34 +296,6 @@ class TestMergeFieldsSafely:
         for i, f in enumerate(merged):
             assert f["ord"] == i
 
-    def test_corruption_raises_error(self):
-        """If remote field order gets corrupted during merge, raise."""
-        nt = make_notetype(fields=["A", "B"])
-        nm = NoteModel(nt)
-        existing = copy.deepcopy(nt["flds"])
-        # Create malicious new_flds that would corrupt
-        new_flds = [
-            {
-                "name": "A",
-                "ord": 0,
-                "sticky": False,
-                "rtl": False,
-                "font": "Arial",
-                "size": 20,
-            },
-            {
-                "name": "B",
-                "ord": 1,
-                "sticky": False,
-                "rtl": False,
-                "font": "Arial",
-                "size": 20,
-            },
-        ]
-        # This should NOT raise since order is correct
-        merged = nm._merge_fields_safely(existing, new_flds)
-        assert merged[0]["name"] == "A"
-
 
 # ──────────────────────────────────────────────────────────────────────
 # Change detection (_detect_changes_needed)
@@ -396,9 +323,17 @@ class TestChangeDetection:
         nm.anki_dict["css"] = ".card { color: red; }"
         assert nm._detect_changes_needed(basic_notetype, True) is False
 
-    def test_template_change_detected(self, basic_notetype):
+    @pytest.mark.parametrize(
+        ("tmpl_key", "tmpl_val"),
+        [
+            ("qfmt", "{{Front}} modified"),
+            ("afmt", "{{Back}} modified"),
+            ("name", "Renamed"),
+        ],
+    )
+    def test_template_change_detected(self, basic_notetype, tmpl_key, tmpl_val):
         nm = NoteModel(copy.deepcopy(basic_notetype))
-        nm.anki_dict["tmpls"][0]["qfmt"] = "{{Front}} modified"
+        nm.anki_dict["tmpls"][0][tmpl_key] = tmpl_val
         assert nm._detect_changes_needed(basic_notetype, False) is True
 
     def test_template_change_ignored_projektanki(self, basic_notetype):

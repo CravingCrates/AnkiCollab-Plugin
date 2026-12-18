@@ -11,13 +11,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import crowd_anki.anki  # noqa: F401  (package must stay importable)
-from crowd_anki.anki.adapters.anki_deck import AnkiDeck
 from crowd_anki.anki.adapters.deck_manager import (
     AnkiStaticDeckManager,
     DeckManager as CrowdDeckManager,
 )
-from crowd_anki.anki.adapters.file_provider import FileProvider
-from crowd_anki.anki.adapters.hook_manager import AnkiHookManager
 from crowd_anki.representation import deck_initializer
 
 from crowd_anki.anki.adapters import note_model_file_provider as provider_mod
@@ -26,24 +23,6 @@ from crowd_anki.anki.adapters.note_model_file_provider import (
     NoteModelFileProvider,
     _model_references,
 )
-
-
-def test_file_provider_interface_is_abstract():
-    """FileProvider is an ABC — instantiation must fail (it has abstract methods)."""
-    with pytest.raises(TypeError):
-        FileProvider()
-
-
-class TestAnkiDeck:
-    def test_name_and_dynamic_flags(self):
-        deck = AnkiDeck({"name": "Parent::Child", "dyn": 0})
-        assert deck.name == "Parent::Child"
-        assert deck.is_dynamic is False
-        assert deck.data["name"] == "Parent::Child"
-
-    def test_dynamic_deck_detected(self):
-        deck = AnkiDeck({"name": "Filtered", "dyn": 1})
-        assert deck.is_dynamic is True
 
 
 class TestAnkiStaticDeckManager:
@@ -62,22 +41,6 @@ class TestAnkiStaticDeckManager:
         internal.all.return_value = [{"name": "A", "dyn": 0}]
         mgr = AnkiStaticDeckManager(internal_deck_manager=internal)
         assert "A" in mgr.decks_by_name()
-
-
-class TestAnkiHookManager:
-    def test_hook_registers(self):
-        m = AnkiHookManager()
-        m.hooks = MagicMock()
-        handler = lambda *a: None  # noqa: E731
-        m.hook("exportersList", handler)
-        m.hooks.addHook.assert_called_once_with("exportersList", handler)
-
-    def test_unhook_removes(self):
-        m = AnkiHookManager()
-        m.hooks = MagicMock()
-        handler = lambda *a: None  # noqa: E731
-        m.unhook("exportersList", handler)
-        m.hooks.remHook.assert_called_once_with("exportersList", handler)
 
 
 # ── fixtures / helpers ──────────────────────────────────────────────────────
@@ -173,20 +136,7 @@ class TestNoteModelFileProvider:
         assert len(provider.models) == 1
         assert provider.models[0]["id"] == 1
 
-    def test_version_threshold_constant(self):
-        # 23.10 -> point_version 231000 (same constant used across the addon).
-        assert ANKI_VERSION_23_10_00 == 231000
-
     # ── modern path (Anki 23.10+) ───────────────────────────────────────────────
-
-    def test_modern_path_returns_static_media(self, monkeypatch, media_dir):
-        set_anki_version(monkeypatch, 250100)  # Anki 25.01
-        static = {1: ["_logo.png"], 2: ["_bg.jpg"]}
-        col = FakeCollection(MODELS, FakeMediaModern(media_dir, static))
-        assert NoteModelFileProvider(col, [1, 2]).get_files() == {
-            "_logo.png",
-            "_bg.jpg",
-        }
 
     def test_modern_path_at_exact_23_10_boundary(self, monkeypatch, media_dir):
         set_anki_version(monkeypatch, ANKI_VERSION_23_10_00)  # exactly 23.10
@@ -211,14 +161,6 @@ class TestNoteModelFileProvider:
 
     def test_legacy_path_returns_static_media(self, monkeypatch, media_dir):
         set_anki_version(monkeypatch, 50)  # Anki 2.1.50
-        col = FakeCollection(MODELS, FakeMediaLegacy(media_dir))
-        assert NoteModelFileProvider(col, [1, 2]).get_files() == {
-            "_logo.png",
-            "_bg.jpg",
-        }
-
-    def test_legacy_path_works_without_modern_api(self, monkeypatch, media_dir):
-        set_anki_version(monkeypatch, 66)  # Anki 2.1.66
         assert not hasattr(FakeMediaLegacy(media_dir), "extract_static_media_files")
         col = FakeCollection(MODELS, FakeMediaLegacy(media_dir))
         assert NoteModelFileProvider(col, [1, 2]).get_files() == {

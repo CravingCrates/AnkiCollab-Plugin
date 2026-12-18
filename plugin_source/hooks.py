@@ -1,5 +1,6 @@
 import sys
 import webbrowser
+from urllib.parse import urlparse
 from aqt import gui_hooks, mw
 from aqt.browser import Browser, SidebarTreeView, SidebarItem, SidebarItemType
 from anki.decks import DeckId
@@ -21,9 +22,11 @@ from aqt.operations import QueryOp
 import json
 from typing import Sequence, List, Tuple, Optional
 
+from . import collab_status_view
 from . import config_manager
 from . import consent
 from . import note_status
+from . import startup_sync
 from .media_manager import MediaManager  # Import List
 
 from .export_manager import *
@@ -34,7 +37,7 @@ from .gear_menu_setup import (
     on_deck_browser_will_show_options_menu,
 )
 from .dialogs import AddChangelogDialog, ProtectFieldsDialog
-from .var_defs import API_BASE_URL, PREFIX_PROTECTED_FIELDS
+from .var_defs import API_BASE_URL, PREFIX_PROTECTED_FIELDS, WEBSITE_BASE_URL
 
 from .auth_manager import auth_manager
 from .notifications_center import refresh_notifications, register_sync_refresh_hook
@@ -107,7 +110,23 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
         return  # Nothing to remove
 
     # Check if all notes belong to the *same* published deck
-    first_note_card = aqt.mw.col.get_note(nids[0]).cards()[0]
+    valid_nids = []
+    skipped_missing = 0
+    for nid in nids:
+        note = aqt.mw.col.get_note(nid)
+        if not note or not note.cards():
+            skipped_missing += 1
+            continue
+        valid_nids.append(nid)
+
+    if not valid_nids:
+        showInfo(
+            "The selected note(s) do not belong to a published AnkiCollab deck.",
+            parent=window if window is not None else mw,
+        )
+        return
+
+    first_note_card = aqt.mw.col.get_note(valid_nids[0]).cards()[0]
     deckHash, error = get_deck_hash_from_card(first_note_card)
 
     if deckHash is None:
@@ -118,10 +137,10 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
         )
         return
 
-    for nid in nids[1:]:  # Check subsequent notes against the first one's deck hash
+    for nid in valid_nids[
+        1:
+    ]:  # Check subsequent notes against the first one's deck hash
         note = aqt.mw.col.get_note(nid)
-        if not note or not note.cards():
-            continue  # Skip if note or cards are missing
         current_hash, _ = get_deck_hash_from_card(note.cards()[0])
         if current_hash != deckHash:
             showInfo(
@@ -130,7 +149,7 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
             )
             return
 
-    guids = get_guids_from_noteids(logger, nids)
+    guids = get_guids_from_noteids(logger, valid_nids)
     if not guids:
         showInfo(
             "Could not retrieve unique identifiers for the selected notes.",
@@ -138,7 +157,7 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
         )
         return
 
-    rationale, commit_text = get_commit_info(11, parent=window)
+    rationale, commit_text, _ = get_commit_info(11, parent=window)
     if rationale is None:
         return  # User cancelled
 
@@ -157,10 +176,10 @@ def remove_notes(nids: Sequence[NoteId], window=None) -> None:
         response.raise_for_status()
         logger.debug(f"Removal request response: {response.text}")
         if askUser(
-            f"Successfully requested removal of {len(nids)} note(s) from AnkiCollab.\nDo you want to delete them locally now?",
+            f"Successfully requested removal of {len(valid_nids)} note(s) from AnkiCollab.\nDo you want to delete them locally now?",
             parent=window if window is not None else mw,
         ):
-            delete_notes(nids)
+            delete_notes(valid_nids)
     except requests.exceptions.RequestException as e:
         showInfo(
             f"Error requesting note removal: {e}",
@@ -258,13 +277,18 @@ def protect_fields_handler(browser: Browser, nids: Sequence[NoteId]) -> None:
         if not aqt.mw.col:
             return  # pointless, but to silence the static python analyzer
 
+        protect_exact_lower = PREFIX_PROTECTED_FIELDS.lower()
+        protect_sub_lower = f"{protect_exact_lower}::"
         notes = [aqt.mw.col.get_note(nid) for nid in nids]
         for note in notes:
-            # Remove existing protection tags
+            # Remove existing protection tags (without clobbering unrelated AnkiCollab_Protect_* user tags)
             note.tags = [
                 tag
                 for tag in note.tags
-                if not tag.lower().startswith(PREFIX_PROTECTED_FIELDS.lower())
+                if not (
+                    tag.lower() == protect_exact_lower
+                    or tag.lower().startswith(protect_sub_lower)
+                )
             ]
             # Add new protection tags
             note.tags.extend(new_protect_tags)
@@ -316,6 +340,8 @@ def _get_protected_fields_from_tags(note) -> List[str]:
             field_part = tag[
                 len(PREFIX_PROTECTED_FIELDS) + 2 :
             ]  # Skip "AnkiCollab_Protect::"
+            if not field_part:
+                continue
             if field_part.lower() == "all":
                 # If "All" tag exists, return all field names
                 return list(note.keys()) + ["Tags"]
@@ -604,17 +630,37 @@ def _open_note_on_ankicollab(note_id: NoteId, editor=None) -> None:
     response.raise_for_status()
 
     target_url = response.json()["url"]
+    parsed = urlparse(target_url) if isinstance(target_url, str) else None
+    trusted_parsed = urlparse(WEBSITE_BASE_URL)
+    trusted_host = trusted_parsed.netloc.lower()
+    allowed_schemes = (
+        ("https",) if trusted_parsed.scheme.lower() == "https" else ("http", "https")
+    )
+    if (
+        not parsed
+        or parsed.scheme.lower() not in allowed_schemes
+        or not parsed.netloc
+        or (
+            parsed.netloc.lower() != trusted_host
+            and not parsed.netloc.lower().endswith("." + trusted_host)
+        )
+    ):
+        logger.warning(f"Blocked untrusted review URL: {target_url}")
+        return
     webbrowser.open(target_url)
 
 
 def _suggest_from_editor(editor) -> None:
+    note = getattr(editor, "note", None)
+    if note is None or not note.id:
+        return
     try:
-        status = _note_status_for_editor(getattr(editor, "note", None))
+        status = _note_status_for_editor(note)
     except Exception as e:
         logger.warning(f"Could not read the AnkiCollab status of a note: {e}")
         status = None
     rationale = 6 if status is note_status.NoteStatus.NOT_ON_COLLAB else 2
-    suggest_notes([editor.note.id], rationale, editor=editor)
+    suggest_notes([note.id], rationale, editor=editor)
 
 
 def init_editor_card(buttons: List[str], editor):
@@ -668,6 +714,12 @@ _DEFAULT_BUTTON_STATE = (
     _OPEN_NOTE_TIP,
     True,
 )
+# A note outside every subscribed deck can be neither suggested nor opened
+_NOT_IN_SUBSCRIBED_DECK = "not_in_subscribed_deck"
+_NOT_IN_SUBSCRIBED_DECK_TIP = (
+    "AnkiCollab: This note isn't in a deck you're subscribed to"
+)
+
 _BUTTON_STATES = {
     note_status.NoteStatus.NOT_ON_COLLAB: (
         "AC: Suggest new note",
@@ -683,16 +735,31 @@ _BUTTON_STATES = {
         "AnkiCollab: This note was deleted from the deck on AnkiCollab",
         False,
     ),
+    _NOT_IN_SUBSCRIBED_DECK: (
+        _SUGGEST_CHANGES_LABEL,
+        _NOT_IN_SUBSCRIBED_DECK_TIP,
+        False,
+        _NOT_IN_SUBSCRIBED_DECK_TIP,
+        False,
+    ),
 }
 
 
 def _set_editor_button(editor, button_id: str, label, tip: str, enabled: bool):
     # The editor adds its toolbar buttons after the first note has loaded, so
-    # keep looking for the button for up to 2 seconds before giving up
+    # keep looking for the button for up to 2 seconds before giving up.
+    # A per-button generation counter keeps a late retry from overwriting a
+    # newer note's state.
     script = (
-        "var b = document.getElementById(%s);"
+        "var id = %s;"
+        " var g = (window._acBtnGen = window._acBtnGen || {});"
+        " var gen = (g[id] = (g[id] || 0) + 1);"
+        " (function apply(tries) {"
+        " if (g[id] !== gen) return;"
+        " var b = document.getElementById(id);"
         " if (!b) { if (tries > 0) setTimeout(function () { apply(tries - 1); }, 100); return; }"
         "%s b.title = %s; b.disabled = %s;"
+        " })(20);"
         % (
             json.dumps(button_id),
             f" b.textContent = {json.dumps(label)};" if label is not None else "",
@@ -700,21 +767,23 @@ def _set_editor_button(editor, button_id: str, label, tip: str, enabled: bool):
             "false" if enabled else "true",
         )
     )
-    editor.web.eval(f"(function apply(tries) {{ {script} }})(20);")
+    editor.web.eval(f"(function () {{ {script} }})();")
 
 
-def _note_status_for_editor(note) -> Optional[note_status.NoteStatus]:
+def _note_status_for_editor(note):
+    """The note's ``NoteStatus``, ``_NOT_IN_SUBSCRIBED_DECK``, or ``None``
+    when it cannot be told."""
     if note is None or not note.id:
         return None
     cards = note.cards()
     if not cards:
         return None
-    deck_hash, _error = get_deck_hash_from_card(cards[0])
-    if deck_hash is None:
-        return None
     store = note_status.CollabNoteStore.for_current_profile()
     if store is None:
         return None
+    deck_hash, _error = get_deck_hash_from_card(cards[0])
+    if deck_hash is None:
+        return _NOT_IN_SUBSCRIBED_DECK
     return store.status(note.guid, deck_hash)
 
 
@@ -748,7 +817,6 @@ def refresh_note_status_record() -> None:
         if store is None:
             return
         deck_hashes = [deck_hash for deck_hash, _details in DeckManager()]
-        logged_in = auth_manager.is_logged_in()
     except Exception as e:
         logger.warning(f"Could not prepare the AnkiCollab note record: {e}")
         return
@@ -760,7 +828,7 @@ def refresh_note_status_record() -> None:
 
     def fill():
         try:
-            if not logged_in:
+            if not auth_manager.is_logged_in():
                 store.forget_decks_except(deck_hashes)
                 return
             note_status.fill_missing_decks(store, deck_hashes, post)
@@ -859,64 +927,26 @@ def make_new_card(note: NoteId):
     )
 
     if checkbox and checkbox.isChecked():
-        suggest_notes([note.id], 6)  # type: ignore # New card rationale
+        # New card rationale
+        suggest_notes([note.id], 6, add_cards_window=add_cards_window)  # type: ignore
 
 
 def request_update(silent) -> None:
-    if not auth_manager.is_logged_in():
-        aqt.utils.tooltip("Log in to AnkiCollab to check for updates.")
+    if not auth_manager.has_stored_token():
+        if not silent:
+            aqt.utils.tooltip("Log in to AnkiCollab to check for updates.")
         return
 
-    # Validate token with server before starting the pull
-    try:
-        from .api_client import api_client
-
-        check = api_client.post_empty("/CheckUserToken", timeout=5)
-        if check.status_code != 200 or check.text != "true":
-            # api_client already called handle_auth_failure() for 401
-            if check.status_code != 401:
-                auth_manager.handle_auth_failure()
-            return
-    except RuntimeError:
-        # "Not logged in" — already handled by api_client
-        return
-    except Exception:
-        pass  # Network error — proceed and let pull handle it
-
-    handle_pull(None, silent)
+    handle_pull(None, silent, validate_token=True)
 
 
 def async_update(silent: bool = False) -> None:
     """Asynchronous update check. This is called when the user clicks the update button."""
-    if not auth_manager.is_logged_in():
-        aqt.utils.tooltip("Log in to AnkiCollab to check for updates.")
-        return
-
     request_update(silent)
 
 
 def autoUpdate():
-    config = config_manager.get_config()
-    settings = config.get("settings", {})
-    startup_check_enabled = bool(settings.get("pull_on_startup", False))
-
-    if startup_check_enabled:
-        # Run the update once the ankiweb sync is done
-        if mw.pm.auto_syncing_enabled() and mw.pm.sync_auth() and not mw.safeMode:
-
-            def on_sync_finished_hk():
-                # run reload_data AFTER sync is finished
-                async_update(True)
-
-                try:
-                    gui_hooks.sync_did_finish.remove(on_sync_finished_hk)
-                except ValueError:
-                    pass  # Hook wasn't registered, ignore
-
-            gui_hooks.sync_did_finish.append(on_sync_finished_hk)
-        else:
-            # No auto-sync or not configured for sync, run immediately
-            async_update(True)
+    startup_sync.on_profile_opened()
 
 
 import struct
@@ -934,12 +964,13 @@ def hk_get_image_dimensions(image_path: str) -> Tuple[int, int]:
             head = fhandle.read(31)
             size = len(head)
             if size >= 12 and head.startswith(b"RIFF") and head[8:12] == b"WEBP":
-                if head[12:16] == b"VP8 ":
-                    width, height = struct.unpack("<HH", head[26:30])
-                elif head[12:16] == b"VP8X":
-                    width = struct.unpack("<I", head[24:27] + b"\0")[0]
-                    height = struct.unpack("<I", head[27:30] + b"\0")[0]
-                elif head[12:16] == b"VP8L":
+                if head[12:16] == b"VP8 " and size >= 30:
+                    w_raw, h_raw = struct.unpack("<HH", head[26:30])
+                    width, height = w_raw & 0x3FFF, h_raw & 0x3FFF
+                elif head[12:16] == b"VP8X" and size >= 30:
+                    width = struct.unpack("<I", head[24:27] + b"\0")[0] + 1
+                    height = struct.unpack("<I", head[27:30] + b"\0")[0] + 1
+                elif head[12:16] == b"VP8L" and size >= 25:
                     b = head[21:25]
                     width = (((b[1] & 63) << 8) | b[0]) + 1
                     height = (
@@ -1000,6 +1031,8 @@ def onProfileLoaded():
 
 def onProfileWillClose():
     """Called when the Anki profile is about to close."""
+    startup_sync.on_profile_will_close()
+
     import asyncio
     from . import main
 
@@ -1070,6 +1103,7 @@ def _on_profile_changed_for_note_status(_profile_name: str) -> None:
 # --- Hook Registration ---
 def hooks_init():
     """Registers all hooks. Internal checks within callbacks manage behavior."""
+    startup_sync.register_hooks()
     gui_hooks.profile_did_open.append(onProfileLoaded)
     config_manager.add_profile_changed_listener(_on_profile_changed_for_note_status)
     gui_hooks.profile_will_close.append(onProfileWillClose)
@@ -1083,6 +1117,9 @@ def hooks_init():
     # Editor related
     gui_hooks.editor_did_init_buttons.append(init_editor_card)
     gui_hooks.editor_did_load_note.append(update_editor_note_status)
+
+    # Browser column, search terms and review badge
+    collab_status_view.register_hooks()
 
     # Browser related
     gui_hooks.deck_browser_will_show_options_menu.append(

@@ -201,6 +201,7 @@ def retry(
         requests.RequestException,
         TimeoutError,
         MediaServerError,
+        MediaRateLimitError,
         MediaUploadError,
         MediaDownloadError,
     ),
@@ -587,6 +588,45 @@ class MediaManager:
         if isinstance(filename, str) and filename:
             failed_filenames.add(filename)
 
+    def _validate_transfer_url(
+        self, url: str, error_cls: Type[MediaError], base_context: Dict
+    ) -> bool:
+        """Validate http/https URL and return True if same-origin as ``api_base_url``."""
+        parsed = urlparse(url) if isinstance(url, str) else None
+        if (
+            not parsed
+            or parsed.scheme.lower() not in ("http", "https")
+            or not parsed.netloc
+        ):
+            err = error_cls(f"Unsafe transfer URL: {url}")
+            self._raise_with_metadata(err, {**base_context, "reason": "unsafe_url"})
+        api_parsed = urlparse(self.api_base_url)
+        return (parsed.scheme.lower(), parsed.netloc.lower()) == (
+            api_parsed.scheme.lower(),
+            api_parsed.netloc.lower(),
+        )
+
+    @staticmethod
+    def _is_safe_media_path(base_dir: Path, filename: str) -> Optional[Path]:
+        if (
+            not filename
+            or not isinstance(filename, str)
+            or "/" in filename
+            or "\\" in filename
+            or "\x00" in filename
+            or filename in (".", "..")
+        ):
+            return None
+        candidate = base_dir / filename
+        try:
+            if candidate.is_symlink():
+                return None
+            resolved = candidate.resolve()
+            resolved.relative_to(base_dir.resolve())
+        except (OSError, ValueError, RuntimeError):
+            return None
+        return candidate
+
     def _get_executor_max_workers(self) -> int:
         """Calculate the optimal number of thread pool workers."""
         cpu_count = os.cpu_count() or 2
@@ -879,6 +919,11 @@ class MediaManager:
                 binary_hash = binascii.unhexlify(file_hash)
                 base64_md5 = base64.b64encode(binary_hash).decode("ascii")
                 headers = {"Content-Type": content_type, "Content-MD5": base64_md5}
+                same_origin = self._validate_transfer_url(
+                    upload_url, MediaUploadError, base_context
+                )
+                if not same_origin:
+                    headers["Authorization"] = None  # type: ignore[assignment]
 
                 # Ensure executor is available, recreating if necessary
                 self._ensure_executor_available()
@@ -989,6 +1034,9 @@ class MediaManager:
             "url_host": urlparse(url).netloc if url else None,
         }
 
+        same_origin = self._validate_transfer_url(url, MediaDownloadError, base_context)
+        req_headers = None if same_origin else {"Authorization": None}
+
         try:
             # Check if executor is still available
             try:
@@ -1005,12 +1053,22 @@ class MediaManager:
                 downloaded_ok = False
                 try:
                     with self.session.get(
-                        url, stream=True, timeout=REQUEST_TIMEOUT * 2, verify=VERIFY_SSL
+                        url,
+                        stream=True,
+                        headers=req_headers,
+                        timeout=REQUEST_TIMEOUT * 2,
+                        verify=VERIFY_SSL,
                     ) as response:  # Longer timeout for download, verify SSL
                         response.raise_for_status()
+                        downloaded_bytes = 0
                         with open(temp_destination, "wb") as f:
                             for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
                                 if chunk:
+                                    downloaded_bytes += len(chunk)
+                                    if downloaded_bytes > MAX_FILE_SIZE:
+                                        raise IOError(
+                                            f"Downloaded file exceeded MAX_FILE_SIZE ({MAX_FILE_SIZE} bytes)"
+                                        )
                                     f.write(chunk)
                         downloaded_ok = True  # Mark as successful only if fully written
                     return downloaded_ok
@@ -1060,7 +1118,6 @@ class MediaManager:
                         logger.debug(
                             f"Destination {destination} already exists, discarding downloaded temp file"
                         )
-                        temp_file_renamed = True  # Mark as handled (will skip cleanup)
                         return True
 
                     # Attempt atomic rename if possible, otherwise normal rename
@@ -1072,7 +1129,6 @@ class MediaManager:
                         logger.debug(
                             f"Destination {destination} created by another download during rename, discarding temp file"
                         )
-                        temp_file_renamed = True  # Mark as handled
                         return True
                     try:
                         os.rename(temp_destination, destination)  # Fallback
@@ -1083,7 +1139,6 @@ class MediaManager:
                             logger.debug(
                                 f"Destination {destination} exists after rename failure, assuming success"
                             )
-                            temp_file_renamed = True
                             return True
                         logger.error(
                             f"Failed to rename temp file {temp_destination} to {destination}: {rename_err2}"
@@ -1257,7 +1312,7 @@ class MediaManager:
                     logger.warning(
                         f"Invalid manifest format or no files found in batch {i // manifest_batch_size + 1}."
                     )
-            except MediaServerError as e:
+            except (MediaServerError, MediaRateLimitError) as e:
                 logger.error(
                     f"Failed to get manifest batch {i // manifest_batch_size + 1}: {e}"
                 )
@@ -1342,6 +1397,7 @@ class MediaManager:
             download_batch = all_files_to_download[i : i + download_batch_size]
             batch_tasks = []
             files_in_task = []
+            urls_in_task = []
             seen_in_batch = (
                 set()
             )  # Track filenames in current batch to avoid concurrent downloads
@@ -1366,20 +1422,13 @@ class MediaManager:
                     continue
 
                 seen_in_batch.add(filename)
-                destination = self.media_folder / filename
-
-                # Path traversal protection: ensure destination stays within media folder
-                try:
-                    resolved = destination.resolve()
-                    resolved.relative_to(self.media_folder.resolve())
-                except ValueError:
+                destination = self._is_safe_media_path(self.media_folder, filename)
+                if destination is None or not self._is_allowed_file_type(
+                    destination, is_static=filename.startswith("_")
+                ):
                     logger.warning(
-                        f"Path traversal detected in filename '{filename}', skipping"
+                        f"Unsafe or disallowed filename '{filename}' in manifest, skipping"
                     )
-                    total_failed += 1
-                    continue
-                except (OSError, RuntimeError):
-                    logger.warning(f"Invalid filename '{filename}', skipping")
                     total_failed += 1
                     continue
 
@@ -1391,6 +1440,7 @@ class MediaManager:
 
                 batch_tasks.append(self.download_file(download_url, destination))
                 files_in_task.append(filename)  # Keep track of filenames for logging
+                urls_in_task.append(download_url)
 
             # Wait for this download batch to complete
             if batch_tasks:
@@ -1430,9 +1480,7 @@ class MediaManager:
                             "deck_hash": deck_hash,
                             "filename": task_filename,
                             "download_url": (
-                                download_batch[idx].get("download_url")
-                                if idx < len(download_batch)
-                                else None
+                                urls_in_task[idx] if idx < len(urls_in_task) else None
                             ),
                         }
                         if isinstance(metadata, dict):
@@ -1587,6 +1635,7 @@ class MediaManager:
             return {}, [], {}
 
         # Process notetype static files: skip optimization, skip renaming, directly compute hash and size
+        base_dir_path = Path(base_dir)
         if notetype_file_pairs:
             for filename, notetype_guid in notetype_file_pairs:
                 if not filename:
@@ -1597,8 +1646,10 @@ class MediaManager:
                         f"Skipping notetype static file without '_' prefix: {filename}"
                     )
                     continue
-                filepath = os.path.join(base_dir, filename)
-                filepath_obj = Path(filepath)
+                filepath_obj = self._is_safe_media_path(base_dir_path, filename)
+                if filepath_obj is None:
+                    logger.warning(f"Skipping unsafe notetype static path: {filename}")
+                    continue
                 if not filepath_obj.exists() or not filepath_obj.is_file():
                     continue
                 if not self._is_allowed_file_type(filepath_obj, is_static=True):
@@ -1644,8 +1695,10 @@ class MediaManager:
             if not filename:
                 continue
 
-            filepath = os.path.join(base_dir, filename)
-            filepath_obj = Path(filepath)
+            filepath_obj = self._is_safe_media_path(base_dir_path, filename)
+            if filepath_obj is None:
+                logger.warning(f"Skipping unsafe media path: {filename}")
+                continue
 
             if not filepath_obj.exists() or not filepath_obj.is_file():
                 continue
@@ -2387,7 +2440,7 @@ class MediaManager:
                     "failed": total_failed_count,
                     "failed_filenames": sorted(failed_filenames_set),
                 }
-            except MediaServerError as e:
+            except (MediaServerError, MediaRateLimitError) as e:
                 logger.error(f"Server error confirming bulk upload: {e}")
                 metadata = getattr(e, "metadata", {})
                 if metadata.get("status_code") == 401:

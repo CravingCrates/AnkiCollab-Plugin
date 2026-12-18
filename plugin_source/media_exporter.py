@@ -33,7 +33,7 @@ def gather_media_from_css(css: str) -> List[str]:
             |                   # or
             '(_[^']+)'          # single quoted
             |                   # or
-            (_.+)               # unquoted filename
+            (_[^)\s]+)          # unquoted filename
         \s*\))
     """)
 
@@ -122,7 +122,8 @@ class MediaExporter(ABC):
         Returns a generator that yields the total media files exported so far and filenames as they are exported.
         """
 
-        media_dir = self.col.media.dir()
+        media_dir = Path(self.col.media.dir()).resolve()
+        dest_dir = Path(folder).resolve()
         seen = set()
         exported = set()
         for filenames in self.file_lists():
@@ -131,14 +132,31 @@ class MediaExporter(ABC):
                     continue
                 seen.add(filename)
                 if (
+                    not filename
+                    or "/" in filename
+                    or "\\" in filename
+                    or "\x00" in filename
+                    or filename in (".", "..")
+                ):
+                    continue
+                if (
                     self.exts is not None
                     and os.path.splitext(filename)[1][1:] not in self.exts
                 ):
                     continue
-                src_path = os.path.join(media_dir, filename)
-                if not os.path.exists(src_path):
+                src_candidate = media_dir / filename
+                dest_candidate = dest_dir / filename
+                try:
+                    if src_candidate.is_symlink() or dest_candidate.is_symlink():
+                        continue
+                    src_path = src_candidate.resolve()
+                    dest_path = dest_candidate.resolve()
+                    src_path.relative_to(media_dir)
+                    dest_path.relative_to(dest_dir)
+                except (OSError, ValueError):
                     continue
-                dest_path = os.path.join(folder, filename)
+                if not src_path.is_file():
+                    continue
                 shutil.copyfile(src_path, dest_path)
                 exported.add(filename)
             yield len(exported), filenames

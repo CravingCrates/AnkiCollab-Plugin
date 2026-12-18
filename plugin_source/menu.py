@@ -29,11 +29,13 @@ from aqt.qt import (
 )
 
 from datetime import datetime, timezone
+from typing import Optional
 import webbrowser
 
 from . import config_manager
 from . import consent
 from . import note_status
+from . import startup_sync
 from .identifier import subscribe_to_deck, unsubscribe_from_deck
 from .var_defs import DEFAULT_PROTECTED_TAGS
 from .utils import get_local_deck_from_hash, DeckManager
@@ -120,6 +122,8 @@ def _on_erase_finished(deck_hash, accepted):
 
 
 def delete_subscription(deck_hash, parent_dialog=None):
+    if deck_hash in ("settings", "auth"):
+        return False
     if not askUser(
         f"Are you sure you want to delete the subscription for '{deck_hash}'?",
         title="Delete Subscription",
@@ -221,11 +225,18 @@ def add_to_table(line_edit, table, dialog):
             line_edit.setText("")
             return
 
+        if startup_sync.is_pull_in_progress():
+            showInfo(
+                "AnkiCollab is currently checking for updates. Please wait a moment and try again.",
+                parent=dialog,
+            )
+            return
+
         strings_data[string] = {
             "timestamp": "2022-12-31 23:59:59",
             "deckId": 0,
             "optional_tags": {},
-            "personal_tags": DEFAULT_PROTECTED_TAGS,
+            "personal_tags": list(DEFAULT_PROTECTED_TAGS),
             consent.STATS_TIMESTAMP_KEY: 0,
         }
         config_manager.write_config(strings_data)
@@ -466,16 +477,75 @@ def _describe_consent_state(deck_hash, record, stats_supported):
     return text
 
 
+def _apply_subscription_settings(
+    deck_hash: str,
+    *,
+    local_deck_id: int,
+    new_notes_home_deck: Optional[int],
+    auto_approve: bool,
+    consent_update: Optional[tuple] = None,
+) -> bool:
+    """Persist per-subscription settings against a fresh stored config snapshot.
+
+    Re-reads config at save time so concurrent writes (e.g. background syncs
+    or other subscription changes) are preserved and a subscription removed
+    while the dialog was open is never resurrected.
+
+    Returns ``True`` if the subscription was updated, ``False`` if it no
+    longer exists in config.
+    """
+    if not deck_hash or deck_hash in ("settings", "auth"):
+        return False
+
+    fresh_data = config_manager.get_stored_config()
+    if not isinstance(fresh_data, dict):
+        return False
+
+    fresh_details = fresh_data.get(deck_hash)
+    if not isinstance(fresh_details, dict):
+        return False
+
+    fresh_details["deckId"] = local_deck_id
+    if new_notes_home_deck is None:
+        fresh_details.pop("new_notes_home_deck", None)
+    else:
+        fresh_details["new_notes_home_deck"] = new_notes_home_deck
+
+    fresh_details["auto_approve"] = bool(auto_approve)
+
+    if consent_update is not None:
+        write_consent, record, queue_erasure = consent_update
+        if record is None:
+            # Turning sharing off must never be blocked: drop the record so
+            # nothing can be uploaded, and queue the erase.
+            fresh_details.pop(consent.CONSENT_KEY, None)
+            fresh_details.pop(consent.LEGACY_KEY, None)
+        else:
+            fresh_details[consent.CONSENT_KEY] = record
+            fresh_details.pop(consent.LEGACY_KEY, None)
+        if write_consent is False:
+            # Re-sharing later has to send the full history again.
+            consent.reset_stats_watermark(fresh_details)
+        if queue_erasure:
+            consent.add_to_queue(fresh_data, deck_hash)
+
+    config_manager.write_config(fresh_data)
+    return True
+
+
 def edit_subscription_details(deck_hash, parent_dialog):
     """Edit detailed settings for a specific subscription"""
     colors = get_colors()
 
     strings_data = config_manager.get_stored_config()
-    if deck_hash not in strings_data:
+    details = strings_data.get(deck_hash) if isinstance(strings_data, dict) else None
+    if (
+        not deck_hash
+        or deck_hash in ("settings", "auth")
+        or not isinstance(details, dict)
+    ):
         showInfo("Subscription not found!")
         return
-
-    details = strings_data[deck_hash]
 
     dialog = QDialog(parent_dialog)
     dialog.setWindowTitle("Subscription Settings")
@@ -644,6 +714,26 @@ def edit_subscription_details(deck_hash, parent_dialog):
 
     layout.addWidget(review_group)
 
+    # Suggestions (per-subscription auto-approve default for maintainers)
+    suggestions_group = QGroupBox("Suggestions")
+    suggestions_group.setStyleSheet(get_groupbox_style())
+    suggestions_layout = QVBoxLayout(suggestions_group)
+
+    auto_approve_cb = QCheckBox("Auto-approve changes by default (maintainers only)")
+    auto_approve_cb.setStyleSheet(f"color: {colors['text_primary']};")
+    auto_approve_cb.setChecked(bool(details.get("auto_approve", False)))
+    suggestions_layout.addWidget(auto_approve_cb)
+
+    auto_approve_hint = QLabel(
+        "Pre-checks 'Approve automatically' when you suggest changes to this "
+        "deck. Only takes effect if you are a maintainer of this deck."
+    )
+    auto_approve_hint.setWordWrap(True)
+    auto_approve_hint.setStyleSheet(f"color: {colors['text_muted']}; font-size: 11px;")
+    suggestions_layout.addWidget(auto_approve_hint)
+
+    layout.addWidget(suggestions_group)
+
     # Buttons - Cancel on left, Save on right
     button_layout = QHBoxLayout()
     button_layout.addStretch()
@@ -661,16 +751,24 @@ def edit_subscription_details(deck_hash, parent_dialog):
                 showInfo("Anki collection is not available. Please try again.")
                 return
 
-            # Validate deck selection
+            # Validate deck selections before prompting for consent erasure
             local_deck_name = local_deck_combo.currentText()
             if not local_deck_name:
                 showInfo("Please select a local deck.")
                 return
 
+            new_notes_deck_name = None
+            if not same_deck_radio.isChecked():
+                new_notes_deck_name = new_notes_combo.currentText()
+                if not new_notes_deck_name:
+                    showInfo("Please select a new notes deck.")
+                    return
+
             # Consent is written only when the user changed it. Writing on
             # every save would let someone record a decline just by opening
             # this window to change a deck.
             erase_requested = False
+            consent_update = None
             plan = (
                 consent.plan_change(rendered_consent, share_checkbox.isChecked())
                 if stats_supported
@@ -688,48 +786,33 @@ def edit_subscription_details(deck_hash, parent_dialog):
                 erase_requested = plan.queue_erasure
 
                 record = consent.build_record(plan.write)
-                if record is None:
-                    if plan.write:
-                        showInfo(
-                            "Could not verify your AnkiCollab account. Please "
-                            "log in and try again."
-                        )
-                        return
-                    # Turning sharing off must never be blocked: drop the
-                    # record so nothing can be uploaded, and queue the erase.
-                    details.pop(consent.CONSENT_KEY, None)
-                    details.pop(consent.LEGACY_KEY, None)
-                else:
-                    details[consent.CONSENT_KEY] = record
-                    details.pop(consent.LEGACY_KEY, None)
-                if plan.write is False:
-                    # Re-sharing later has to send the full history again.
-                    consent.reset_stats_watermark(details)
-                if plan.queue_erasure:
-                    consent.add_to_queue(strings_data, deck_hash)
-
-            # Save local deck
-            local_deck_id = mw.col.decks.id(local_deck_name)
-            details["deckId"] = local_deck_id
-
-            # Save new notes deck
-            if same_deck_radio.isChecked():
-                # Remove new_notes_home_deck if it exists
-                if "new_notes_home_deck" in details:
-                    del details["new_notes_home_deck"]
-            else:
-                # Validate new notes deck selection
-                new_notes_deck_name = new_notes_combo.currentText()
-                if not new_notes_deck_name:
-                    showInfo("Please select a new notes deck.")
+                if record is None and plan.write:
+                    showInfo(
+                        "Could not verify your AnkiCollab account. Please "
+                        "log in and try again."
+                    )
                     return
+                consent_update = (plan.write, record, plan.queue_erasure)
 
-                # Set custom new notes deck
-                new_notes_deck_id = mw.col.decks.id(new_notes_deck_name)
-                details["new_notes_home_deck"] = new_notes_deck_id
+            local_deck_id = mw.col.decks.id(local_deck_name)
+            new_notes_deck_id = (
+                None
+                if same_deck_radio.isChecked()
+                else mw.col.decks.id(new_notes_deck_name)
+            )
 
-            # Save to config
-            config_manager.write_config(strings_data)
+            # Save to config against a fresh snapshot
+            if not _apply_subscription_settings(
+                deck_hash,
+                local_deck_id=local_deck_id,
+                new_notes_home_deck=new_notes_deck_id,
+                auto_approve=auto_approve_cb.isChecked(),
+                consent_update=consent_update,
+            ):
+                showInfo("Subscription no longer exists.", parent=dialog)
+                dialog.reject()
+                return
+
             dialog.accept()
             parent_dialog.accept()  # Close parent dialog
             on_edit_list()  # Reopen with updated data
@@ -1124,6 +1207,26 @@ intellectual property holder(s) to share it on AnkiCollab."""
     dialog.exec()
 
 
+def _apply_global_settings(settings_updates: dict) -> None:
+    """Persist Global Settings against a fresh stored config snapshot.
+
+    Re-reads config at save time so concurrent writes (e.g. background syncs,
+    unsubscribes, or per-subscription settings) are preserved and removed decks
+    are never resurrected.
+    """
+    fresh_data = config_manager.get_stored_config()
+    if not isinstance(fresh_data, dict):
+        fresh_data = {}
+
+    fresh_settings = fresh_data.get("settings")
+    if not isinstance(fresh_settings, dict):
+        fresh_settings = {}
+        fresh_data["settings"] = fresh_settings
+    fresh_settings.update(settings_updates)
+
+    config_manager.write_config(fresh_data)
+
+
 def show_global_settings_dialog(parent_dialog):
     """Show settings dialog (formerly deck structure settings)"""
     colors = get_colors()
@@ -1146,7 +1249,7 @@ def show_global_settings_dialog(parent_dialog):
 
     # Get current settings
     strings_data = config_manager.get_stored_config()
-    if "settings" not in strings_data:
+    if not isinstance(strings_data.get("settings"), dict):
         strings_data["settings"] = {}
     settings = strings_data["settings"]
 
@@ -1166,7 +1269,7 @@ def show_global_settings_dialog(parent_dialog):
     pull_on_startup_cb.setStyleSheet(checkbox_style)
     pull_on_startup_cb.setChecked(bool(settings.get("pull_on_startup", False)))
     pull_on_startup_cb.setToolTip(
-        "Automatically fetch updates when Anki opens (may slow startup)"
+        "Automatically check for AnkiCollab updates in the background"
     )
 
     suspend_new_cards_cb = QCheckBox("Automatically suspend new Cards")
@@ -1190,13 +1293,6 @@ def show_global_settings_dialog(parent_dialog):
         "Don't delete empty subdecks after sync - useful for custom organization"
     )
 
-    auto_approve_cb = QCheckBox("Auto-approve changes (maintainer only)")
-    auto_approve_cb.setStyleSheet(checkbox_style)
-    auto_approve_cb.setChecked(bool(settings.get("auto_approve", False)))
-    auto_approve_cb.setToolTip(
-        "Automatically approve outgoing changes for your decks. Only works if you are a maintainer."
-    )
-
     error_reporting_cb = QCheckBox("Send error reports (recommended)")
     error_reporting_cb.setStyleSheet(checkbox_style)
     error_reporting_cb.setChecked(bool(settings.get("error_reporting_enabled", False)))
@@ -1213,12 +1309,19 @@ def show_global_settings_dialog(parent_dialog):
         "When enabled, the add-on will remember whether the 'Suggest on AnkiCollab' checkbox in the Add Cards dialog was last checked or not, even after restarting Anki."
     )
 
+    review_badge_cb = QCheckBox("Show whether a card is on AnkiCollab during review")
+    review_badge_cb.setStyleSheet(checkbox_style)
+    review_badge_cb.setChecked(bool(settings.get("show_review_status_badge", False)))
+    review_badge_cb.setToolTip(
+        "Shows a small status label at the top of cards from your subscribed decks during review"
+    )
+
     global_layout.addWidget(pull_on_startup_cb)
     global_layout.addWidget(suspend_new_cards_cb)
     global_layout.addWidget(move_cards_cb)
     global_layout.addWidget(keep_empty_subdecks_cb)
-    global_layout.addWidget(auto_approve_cb)
     global_layout.addWidget(remember_suggest_state_cb)
+    global_layout.addWidget(review_badge_cb)
 
     # Add to group
     global_layout.addWidget(error_reporting_cb)
@@ -1381,23 +1484,30 @@ def show_global_settings_dialog(parent_dialog):
             if not askUser(result.message, parent=dialog, title="Shortcut Conflict"):
                 return
 
-        settings["preserve_deck_structure"] = True
-        settings["pull_on_startup"] = pull_on_startup_cb.isChecked()
-        settings["suspend_new_cards"] = suspend_new_cards_cb.isChecked()
-        settings["auto_move_cards"] = move_cards_cb.isChecked()
-        settings["keep_empty_subdecks"] = keep_empty_subdecks_cb.isChecked()
-        settings["remember_suggest_state_between_sessions"] = (
-            remember_suggest_state_cb.isChecked()
-        )
-        settings["error_reporting_enabled"] = error_reporting_cb.isChecked()
-        settings["auto_approve"] = auto_approve_cb.isChecked()
-        settings["shortcut_update_decks"] = (
-            update_seq.toString() if not update_seq.isEmpty() else ""
-        )
-        settings["shortcut_bulk_suggest"] = (
-            bulk_seq.toString() if not bulk_seq.isEmpty() else ""
-        )
-        config_manager.write_config(strings_data)
+        settings_updates = {
+            "preserve_deck_structure": True,
+            "pull_on_startup": pull_on_startup_cb.isChecked(),
+            "suspend_new_cards": suspend_new_cards_cb.isChecked(),
+            "auto_move_cards": move_cards_cb.isChecked(),
+            "keep_empty_subdecks": keep_empty_subdecks_cb.isChecked(),
+            "remember_suggest_state_between_sessions": (
+                remember_suggest_state_cb.isChecked()
+            ),
+            "error_reporting_enabled": error_reporting_cb.isChecked(),
+            "show_review_status_badge": review_badge_cb.isChecked(),
+            "shortcut_update_decks": (
+                update_seq.toString() if not update_seq.isEmpty() else ""
+            ),
+            "shortcut_bulk_suggest": (
+                bulk_seq.toString() if not bulk_seq.isEmpty() else ""
+            ),
+        }
+        try:
+            _apply_global_settings(settings_updates)
+        except (config_manager.NoActiveProfileError, OSError) as exc:
+            logger.warning("Failed to save global settings: %s", exc)
+            showInfo(f"Could not save settings: {exc}", parent=dialog)
+            return
         # Apply telemetry setting immediately
         try:
             init_sentry()
@@ -1425,7 +1535,7 @@ def on_push_all_stats_action():
     if check.status_code != 200 or check.text != "true":
         if check.status_code != 401:
             auth_manager.handle_auth_failure()
-            return
+        return
 
     decks = DeckManager()
     shared = [
@@ -1470,7 +1580,7 @@ def open_website():
 
 
 def on_login_manager_btn():
-    if auth_manager.is_logged_in():
+    if auth_manager.has_stored_token():
         force_logout(False)
         showInfo(
             "You've been logged out successfully.\n\nYour subscriptions are still saved locally."
@@ -1479,7 +1589,7 @@ def on_login_manager_btn():
         # Show Login Dialog
         dialog = LoginDialog(mw)
         result = dialog.exec()
-        if auth_manager.is_logged_in():  # Verify login status *after* dialog closes
+        if auth_manager.has_stored_token():  # Verify login status *after* dialog closes
             showInfo("Welcome back! You're now logged in.")
             update_ui_for_login_state()  # Update UI after successful login
             refresh_note_status_record()
@@ -1505,13 +1615,19 @@ def store_default_config():
     if config_manager.current_profile_name() is None:
         return
 
-    config = config_manager.get_config()
+    stored = config_manager.get_stored_config()
+    auth = config_manager.get_auth()
+    is_new_profile = not stored and not auth
 
-    if "settings" not in config:
+    config = stored if isinstance(stored, dict) else {}
+
+    updated = False
+    if not isinstance(config.get("settings"), dict):
         config["settings"] = {}
+        updated = True
 
     defaults = {
-        "pull_on_startup": False,
+        "pull_on_startup": is_new_profile,
         "suspend_new_cards": False,
         "auto_move_cards": False,  # Note: Action text is "Do not move", so False means "Do move"
         "keep_empty_subdecks": False,
@@ -1524,13 +1640,14 @@ def store_default_config():
         "suggest_on_ankicollab_last_state": False,
         # Error reporting (Sentry)
         "error_reporting_enabled": False,
+        # Review screen: label showing whether the card is on AnkiCollab
+        "show_review_status_badge": False,
         # "My Impact": gates only the once-a-day post-sync line; the menu view is always available.
         "impact_nudge_enabled": True,
         "last_impact_nudge": "",
     }
 
     settings = config["settings"]
-    updated = False
     for key, value in defaults.items():
         if key not in settings:
             settings[key] = value
@@ -1541,7 +1658,7 @@ def store_default_config():
 
 
 def update_ui_for_login_state():
-    logged_in = auth_manager.is_logged_in()
+    logged_in = auth_manager.has_stored_token()
     config = config_manager.get_config()
     settings = config.get("settings", {})
 

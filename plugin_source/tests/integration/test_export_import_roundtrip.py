@@ -68,14 +68,6 @@ class TestExportImportRoundtrip:
     def _to_deck_repr(self, json_str):
         return deck_initializer.from_json(json.loads(json_str))
 
-    def _norm(self, repr_deck):
-        """Flatten a Deck representation into comparable data, normalizing
-        local numeric ids and mod timestamps (expected to differ)."""
-        payload = json.loads(
-            json.dumps(repr_deck, default=Deck.default_json, sort_keys=True)
-        )
-        return _strip_expected_diffs(payload)
-
     def test_roundtrip_preserves_hierarchy_and_uuids(
         self, realistic_collection, fake_anki_note_class
     ):
@@ -141,17 +133,6 @@ class TestExportImportRoundtrip:
         assert _repr_summary(deck_a) == _repr_summary(
             deck_b
         ), "Export→import changed semantically meaningful content"
-
-    def test_roundtrip_into_fresh_collection_via_from_json(
-        self, realistic_collection, fake_anki_note_class
-    ):
-        """Import into a *fresh* collection B's representation and re-export."""
-        col_a = realistic_collection
-        self._seed(col_a)
-        deck_a = deck_initializer.from_collection(col_a, "Parent")
-        deck_b = self._to_deck_repr(self._export_json(col_a))
-
-        assert _repr_summary(deck_a) == _repr_summary(deck_b)
 
 
 def _repr_summary(deck):

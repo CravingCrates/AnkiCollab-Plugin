@@ -55,6 +55,7 @@ _config_cache: Dict[str, Any] = {}
 _auth_cache: Dict[str, Any] = {}
 _device_id_cache: Optional[str] = None
 _defaults_cache: Optional[Dict[str, Any]] = None
+_deck_id_map_cache: Optional[Dict[int, str]] = None
 _listeners: List[Callable[[str], None]] = []
 _initialised = False
 _no_profile_logged = False
@@ -255,7 +256,7 @@ def reset_for_tests(directory: Optional[Path] = None) -> None:
     """
     global _user_files_dir_override, _current_profile_name, _profile_dir
     global _config_cache, _auth_cache, _device_id_cache, _defaults_cache
-    global _initialised, _no_profile_logged
+    global _deck_id_map_cache, _initialised, _no_profile_logged
     with _lock:
         _user_files_dir_override = Path(directory) if directory is not None else None
         _current_profile_name = None
@@ -264,6 +265,7 @@ def reset_for_tests(directory: Optional[Path] = None) -> None:
         _auth_cache = {}
         _device_id_cache = None
         _defaults_cache = None
+        _deck_id_map_cache = None
         _initialised = False
         _no_profile_logged = False
         _listeners.clear()
@@ -598,8 +600,9 @@ def _migrate_auto_approve(directory: Path) -> None:
 
     Older versions stored this maintainer setting next to the credentials, so
     a failed token refresh -- which clears the credentials -- silently reset
-    it. It now lives in ``config.json`` under ``settings``. Idempotent: once
-    the key is gone from ``auth.json`` this is a no-op.
+    it. It was moved to ``config.json`` under ``settings`` (and is then moved
+    onto each deck entry by :func:`_migrate_global_auto_approve`). Idempotent:
+    once the key is gone from ``auth.json`` this is a no-op.
 
     Best-effort, like every other write during activation: leaving the value
     in the wrong file for one more run beats blocking the profile from opening.
@@ -627,6 +630,31 @@ def _migrate_auto_approve(directory: Path) -> None:
         _write_json(auth_path, auth, private=True)
     except OSError as exc:
         logger.warning("AnkiCollab: could not move auto_approve out of auth: %s", exc)
+
+
+def _migrate_global_auto_approve(directory: Path) -> None:
+    """Turn the old global ``auto_approve`` setting into a per-deck one.
+
+    Anyone who had it on keeps it on every deck they are subscribed to: the
+    server ignores it on decks they do not maintain, so nothing changes for
+    them. Decks subscribed to afterwards start off. Idempotent and best-effort,
+    like the migration above.
+    """
+    config_path = directory / CONFIG_FILE
+    config = _read_json(config_path)
+    settings = config.get("settings")
+    if not isinstance(settings, dict) or "auto_approve" not in settings:
+        return
+
+    if settings.pop("auto_approve"):
+        for key, details in config.items():
+            if key not in ("settings", "auth") and isinstance(details, dict):
+                details.setdefault("auto_approve", True)
+
+    try:
+        _write_json(config_path, config)
+    except OSError as exc:
+        logger.warning("AnkiCollab: could not make auto_approve per-deck: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -688,11 +716,12 @@ def _activate(profile_name: str) -> None:
     write still fails loudly, because ``_write_json`` raises the real error.
     """
     global _current_profile_name, _profile_dir, _config_cache
-    global _auth_cache, _device_id_cache
+    global _auth_cache, _device_id_cache, _deck_id_map_cache
 
     directory = profile_dir(profile_name)
     _run_legacy_migration(profile_name, directory)
     _migrate_auto_approve(directory)
+    _migrate_global_auto_approve(directory)
 
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -704,6 +733,7 @@ def _activate(profile_name: str) -> None:
     _current_profile_name = profile_name
     _profile_dir = directory
     _config_cache = _read_json(directory / CONFIG_FILE)
+    _deck_id_map_cache = None
     _auth_cache = _read_json(directory / AUTH_FILE)
 
     device_payload = _read_json(directory / DEVICE_FILE)
@@ -835,6 +865,7 @@ def write_config(config: Dict[str, Any]) -> None:
     *config*, with no defaults merged in. Use :func:`set_value` to change a
     single key without materialising the defaults.
     """
+    global _deck_id_map_cache
     payload = config if isinstance(config, dict) else {}
     with _lock:
         activated = _activate_if_possible()
@@ -842,6 +873,7 @@ def write_config(config: Dict[str, Any]) -> None:
         _write_json(directory / CONFIG_FILE, payload)
         _config_cache.clear()
         _config_cache.update(deepcopy(payload))
+        _deck_id_map_cache = None
     if activated is not None:
         _notify_listeners(activated)
 
@@ -851,17 +883,82 @@ def get_value(key: str, default: Any = None) -> Any:
     return get_config().get(key, default)
 
 
-def get_auto_approve() -> bool:
-    """Whether outgoing changes are auto-approved (maintainer-only setting).
+def get_setting(key: str, default: Any = None) -> Any:
+    """Read one key from the ``settings`` block without deep-copying the whole config."""
+    global _defaults_cache
+    with _lock:
+        activated = _activate_if_possible()
+        found = False
+        value: Any = default
+        if _current_profile_name is not None:
+            settings = _config_cache.get("settings")
+            if isinstance(settings, dict) and key in settings:
+                value = settings[key]
+                found = True
+        else:
+            _log_no_profile_once()
+        if not found:
+            if _defaults_cache is None:
+                _defaults_cache = _load_shipped_defaults()
+            default_settings = _defaults_cache.get("settings")
+            if isinstance(default_settings, dict) and key in default_settings:
+                value = default_settings[key]
+        if isinstance(value, (dict, list, set)):
+            result: Any = deepcopy(value)
+        else:
+            result = value
+    if activated is not None:
+        _notify_listeners(activated)
+    return result
 
-    Stored in ``config.json`` under ``settings``, next to the other user
-    preferences, rather than with the credentials: a failed token refresh
-    clears the credentials and must not reset this.
+
+def get_deck_id_to_hash() -> Dict[int, str]:
+    """Return a cached mapping of local Anki ``deckId`` -> ``deck_hash``.
+
+    Avoids deep-copying the full config on hot paths such as Browser row
+    rendering and card review hooks.
     """
-    settings = get_config().get("settings")
-    if not isinstance(settings, dict):
+    global _deck_id_map_cache
+    with _lock:
+        activated = _activate_if_possible()
+        if _current_profile_name is None:
+            result: Dict[int, str] = {}
+        else:
+            if _deck_id_map_cache is None:
+                mapping: Dict[int, str] = {}
+                for deck_hash, details in _config_cache.items():
+                    if deck_hash in ("settings", "auth") or not isinstance(
+                        details, dict
+                    ):
+                        continue
+                    local_id = details.get("deckId")
+                    if local_id is not None:
+                        mapping.setdefault(local_id, deck_hash)
+                _deck_id_map_cache = mapping
+            result = dict(_deck_id_map_cache)
+    if activated is not None:
+        _notify_listeners(activated)
+    return result
+
+
+def get_auto_approve(deck_hash: str) -> bool:
+    """Whether suggestions to this deck start with auto-approve ticked.
+
+    Stored in ``config.json`` on the deck's entry, rather than with the
+    credentials: a failed token refresh clears the credentials and must not
+    reset this. Only maintainers are actually auto-approved; the server ignores
+    the request from anyone else.
+    """
+    if (
+        not isinstance(deck_hash, str)
+        or not deck_hash
+        or deck_hash in ("settings", "auth")
+    ):
         return False
-    return bool(settings.get("auto_approve", False))
+    details = get_config().get(deck_hash)
+    if not isinstance(details, dict):
+        return False
+    return bool(details.get("auto_approve", False))
 
 
 def set_value(key: str, value: Any) -> None:
@@ -870,14 +967,16 @@ def set_value(key: str, value: Any) -> None:
     The write is applied to the *stored* dict rather than the merged view, so
     reading a config never bakes shipped defaults into the user's file.
     """
+    global _deck_id_map_cache
     with _lock:
         activated = _activate_if_possible()
         directory = _require_profile_dir()
         stored = deepcopy(_config_cache)
-        stored[key] = value
+        stored[key] = deepcopy(value)
         _write_json(directory / CONFIG_FILE, stored)
         _config_cache.clear()
         _config_cache.update(stored)
+        _deck_id_map_cache = None
     if activated is not None:
         _notify_listeners(activated)
 
@@ -889,16 +988,18 @@ def update_values(updates: Dict[str, Any]) -> None:
     keys and the absence of shipped defaults are both preserved, and only one
     file write happens no matter how many keys change.
     """
+    global _deck_id_map_cache
     if not isinstance(updates, dict) or not updates:
         return
     with _lock:
         activated = _activate_if_possible()
         directory = _require_profile_dir()
         stored = deepcopy(_config_cache)
-        stored.update(updates)
+        stored.update(deepcopy(updates))
         _write_json(directory / CONFIG_FILE, stored)
         _config_cache.clear()
         _config_cache.update(stored)
+        _deck_id_map_cache = None
     if activated is not None:
         _notify_listeners(activated)
 

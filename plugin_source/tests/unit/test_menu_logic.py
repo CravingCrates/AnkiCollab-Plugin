@@ -7,16 +7,31 @@ user-visible regression with no UI to catch it.
 """
 
 import re
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import config_manager
 import consent
-from menu import delete_subscription, validate_deck_hash, store_default_config
+import menu
+from menu import (
+    _apply_global_settings,
+    _apply_subscription_settings,
+    add_to_table,
+    delete_subscription,
+    edit_subscription_details,
+    on_login_manager_btn,
+    on_push_all_stats_action,
+    show_global_settings_dialog,
+    store_default_config,
+    update_ui_for_login_state,
+    validate_deck_hash,
+)
 from tests.mocks import spy_config_writes
 
 _ALL_DEFAULTS = {
-    "pull_on_startup": False,
+    "pull_on_startup": True,
     "suspend_new_cards": False,
     "auto_move_cards": False,
     "keep_empty_subdecks": False,
@@ -27,6 +42,7 @@ _ALL_DEFAULTS = {
     "remember_suggest_state_between_sessions": False,
     "suggest_on_ankicollab_last_state": False,
     "error_reporting_enabled": False,
+    "show_review_status_badge": False,
     "impact_nudge_enabled": True,
     "last_impact_nudge": "",
 }
@@ -135,17 +151,100 @@ class TestStoreDefaultConfig:
 
         assert config_manager.current_profile_name() is None
 
-    def test_store_default_config_writes_the_defaults_for_an_open_profile(
-        self, tmp_path, mw_mock
+    @pytest.mark.parametrize(
+        ("seed_cfg", "seed_auth", "expected_pull"),
+        [
+            ({"settings": {"pull_on_startup": False}}, False, False),
+            ({"settings": {"pull_on_startup": True}}, False, True),
+            ({"settings": {"rated_addon": True}}, False, False),
+            ({"alpha-beta-gamma": {"deckId": 1}}, False, False),
+            ({}, True, False),
+            ({}, False, True),
+        ],
+    )
+    def test_pull_on_startup_seeding_rules(
+        self, mw_mock, seed_cfg, seed_auth, expected_pull
     ):
-        config_manager.reset_for_tests(tmp_path / "user_files")
-        config_manager.activate_for_tests("Medicine")
+        self._seed(seed_cfg)
+        if seed_auth:
+            config_manager.write_auth({"token": "t"})
+        else:
+            config_manager.clear_auth()
 
         store_default_config()
 
         stored = config_manager.get_stored_config()
-        assert stored["settings"]["pull_on_startup"] is False
         assert "auth" not in stored
+        assert stored["settings"]["pull_on_startup"] is expected_pull
+
+    def test_non_dict_settings_is_repaired_preserving_existing_profile_status(
+        self, mw_mock
+    ):
+        self._seed({"settings": "corrupt"})
+
+        store_default_config()
+
+        settings = config_manager.get_stored_config()["settings"]
+        assert isinstance(settings, dict)
+        assert settings["pull_on_startup"] is False
+
+    def test_store_default_config_ignores_shipped_defaults_and_does_not_bake_them(
+        self, tmp_path, mw_mock, monkeypatch
+    ):
+        config_manager.reset_for_tests(tmp_path / "user_files")
+        config_manager.activate_for_tests("FreshWithShippedDefaults")
+        monkeypatch.setattr(
+            config_manager,
+            "_defaults_cache",
+            {
+                "settings": {"pull_on_startup": False, "shipped_setting": "ignored"},
+                "shipped_top_level": True,
+            },
+        )
+
+        store_default_config()
+
+        stored = config_manager.get_stored_config()
+        assert stored["settings"]["pull_on_startup"] is True
+        assert "shipped_setting" not in stored["settings"]
+        assert "shipped_top_level" not in stored
+
+        # Subsequent call with complete stored settings performs zero writes
+        writes = spy_config_writes(monkeypatch)
+        store_default_config()
+        assert writes == []
+
+
+class TestAddToTable:
+    def test_blocks_new_subscription_when_startup_pull_is_in_progress(
+        self, mw_mock, monkeypatch
+    ):
+        config_manager.write_config({"settings": {}})
+        line_edit = MagicMock()
+        line_edit.text.return_value = "alpha-beta-gamma"
+        table = MagicMock()
+        dialog = MagicMock()
+        info_calls = []
+
+        monkeypatch.setattr("menu.askUser", lambda *args, **kwargs: True)
+        monkeypatch.setattr(
+            "menu.showInfo",
+            lambda msg, **kwargs: info_calls.append((msg, kwargs)),
+        )
+        subscribe_mock = MagicMock()
+        handle_pull_mock = MagicMock()
+        monkeypatch.setattr("menu.subscribe_to_deck", subscribe_mock)
+        monkeypatch.setattr("menu.handle_pull", handle_pull_mock)
+        monkeypatch.setattr("menu.startup_sync.is_pull_in_progress", lambda: True)
+
+        add_to_table(line_edit, table, dialog)
+
+        assert "alpha-beta-gamma" not in config_manager.get_stored_config()
+        subscribe_mock.assert_not_called()
+        handle_pull_mock.assert_not_called()
+        assert len(info_calls) == 1
+        assert "checking for updates" in info_calls[0][0].lower()
+        assert info_calls[0][1]["parent"] is dialog
 
 
 class TestDeleteSubscription:
@@ -254,3 +353,277 @@ class TestDeleteSubscriptionReviewData:
 
         assert len(questions) == 1
         assert consent.pending_erasures() == []
+
+
+class TestMainThreadLoginUiSafety:
+    """UI login state updates and the Login/Logout button must never perform
+    synchronous network token refresh on the main thread."""
+
+    def test_update_ui_for_login_state_uses_has_stored_token_without_network(
+        self, mw_mock, monkeypatch
+    ):
+        config_manager.write_auth(
+            {
+                "token": "expired_tok",
+                "refresh_token": "valid_ref",
+                "expires_timestamp": 1.0,
+            }
+        )
+        monkeypatch.setattr("menu.refresh_notifications", lambda: None)
+        get_token_mock = MagicMock()
+        monkeypatch.setattr("menu.auth_manager.get_token", get_token_mock)
+        monkeypatch.setattr("menu.auth_manager._loaded", False)
+
+        update_ui_for_login_state()
+
+        get_token_mock.assert_not_called()
+
+    def test_login_button_with_stored_token_logs_out_without_refreshing_first(
+        self, mw_mock, monkeypatch
+    ):
+        config_manager.write_auth(
+            {
+                "token": "expired_tok",
+                "refresh_token": "valid_ref",
+                "expires_timestamp": 1.0,
+            }
+        )
+        monkeypatch.setattr("menu.auth_manager._loaded", False)
+        get_token_mock = MagicMock()
+        logout_mock = MagicMock()
+        monkeypatch.setattr("menu.auth_manager.get_token", get_token_mock)
+        monkeypatch.setattr("menu.force_logout", logout_mock)
+        monkeypatch.setattr("menu.showInfo", lambda *_a, **_kw: None)
+
+        on_login_manager_btn()
+
+        get_token_mock.assert_not_called()
+        logout_mock.assert_called_once_with(False)
+
+
+class TestGlobalSettingsHelpers:
+    def test_apply_global_settings_preserves_concurrent_changes_and_drops(self):
+        # Simulate config modified concurrently (deck1 updated, deck2 removed)
+        # while the settings dialog was open.
+        config_manager.write_config(
+            {
+                "settings": {"pull_on_startup": False, "keep_me": "yes"},
+                "deck1": {
+                    "deckId": 1,
+                    "timestamp": "2026-12-01 00:00:00",
+                    "auto_approve": True,
+                },
+            }
+        )
+
+        _apply_global_settings({"pull_on_startup": True})
+
+        stored = config_manager.get_stored_config()
+        assert stored["settings"]["pull_on_startup"] is True
+        assert stored["settings"]["keep_me"] == "yes"
+        assert stored["deck1"] == {
+            "deckId": 1,
+            "timestamp": "2026-12-01 00:00:00",
+            "auto_approve": True,
+        }
+        assert "deck2" not in stored
+
+    def test_apply_global_settings_repairs_corrupt_settings(self):
+        config_manager.write_config(
+            {"settings": "corrupt", "deck1": {"deckId": 1, "auto_approve": False}}
+        )
+
+        _apply_global_settings({"pull_on_startup": True})
+
+        stored = config_manager.get_stored_config()
+        assert stored["settings"] == {"pull_on_startup": True}
+        assert stored["deck1"] == {"deckId": 1, "auto_approve": False}
+
+
+class TestSubscriptionSettingsHelpers:
+    def test_apply_subscription_settings_updates_deck_and_auto_approve_preserving_other_fields(
+        self,
+    ):
+        config_manager.write_config(
+            {
+                "settings": {"pull_on_startup": True},
+                "deck1": {
+                    "deckId": 1,
+                    "timestamp": "2026-12-01 00:00:00",
+                    "optional_tags": {"a": True},
+                },
+                "deck2": {"deckId": 2, "auto_approve": True},
+            }
+        )
+
+        updated = _apply_subscription_settings(
+            "deck1",
+            local_deck_id=10,
+            new_notes_home_deck=20,
+            auto_approve=True,
+        )
+
+        assert updated is True
+        stored = config_manager.get_stored_config()
+        assert stored["deck1"] == {
+            "deckId": 10,
+            "new_notes_home_deck": 20,
+            "auto_approve": True,
+            "timestamp": "2026-12-01 00:00:00",
+            "optional_tags": {"a": True},
+        }
+        assert stored["deck2"] == {"deckId": 2, "auto_approve": True}
+
+        assert (
+            _apply_subscription_settings(
+                "deck1",
+                local_deck_id=10,
+                new_notes_home_deck=20,
+                auto_approve=False,
+            )
+            is True
+        )
+        assert config_manager.get_auto_approve("deck1") is False
+
+    def test_apply_subscription_settings_clears_new_notes_home_deck_when_none(self):
+        config_manager.write_config({"deck1": {"deckId": 1, "new_notes_home_deck": 99}})
+
+        assert (
+            _apply_subscription_settings(
+                "deck1",
+                local_deck_id=10,
+                new_notes_home_deck=None,
+                auto_approve=False,
+            )
+            is True
+        )
+
+        stored = config_manager.get_stored_config()
+        assert "new_notes_home_deck" not in stored["deck1"]
+        assert stored["deck1"]["deckId"] == 10
+
+    @pytest.mark.parametrize("target", ["missing-deck", "settings", "auth", ""])
+    def test_apply_subscription_settings_does_not_resurrect_deleted_or_reserved_keys(
+        self, target
+    ):
+        initial = {"settings": {"x": 1}, "deck1": {"deckId": 1}}
+        config_manager.write_config(initial)
+
+        updated = _apply_subscription_settings(
+            target,
+            local_deck_id=2,
+            new_notes_home_deck=3,
+            auto_approve=True,
+        )
+
+        assert updated is False
+        assert config_manager.get_stored_config() == initial
+
+    def test_apply_subscription_settings_applies_consent_grant_and_decline(self):
+        config_manager.write_config(
+            {
+                "settings": {},
+                "deck1": {
+                    "deckId": 1,
+                    consent.LEGACY_KEY: True,
+                    consent.STATS_TIMESTAMP_KEY: 123,
+                },
+            }
+        )
+
+        grant_record = {"granted": True, "decided_at": "2026-12-01T00:00:00Z"}
+        assert (
+            _apply_subscription_settings(
+                "deck1",
+                local_deck_id=1,
+                new_notes_home_deck=None,
+                auto_approve=True,
+                consent_update=(True, grant_record, False),
+            )
+            is True
+        )
+        stored = config_manager.get_stored_config()
+        assert stored["deck1"][consent.CONSENT_KEY] == grant_record
+        assert consent.LEGACY_KEY not in stored["deck1"]
+
+        stored["deck1"][consent.LEGACY_KEY] = True
+        config_manager.write_config(stored)
+
+        assert (
+            _apply_subscription_settings(
+                "deck1",
+                local_deck_id=1,
+                new_notes_home_deck=None,
+                auto_approve=False,
+                consent_update=(False, None, True),
+            )
+            is True
+        )
+        stored = config_manager.get_stored_config()
+        assert consent.CONSENT_KEY not in stored["deck1"]
+        assert consent.LEGACY_KEY not in stored["deck1"]
+        assert stored["deck1"][consent.STATS_TIMESTAMP_KEY] == 0
+        assert "deck1" in consent.pending_erasures()
+
+
+class TestMenuSecurityAndStateGuards:
+    def test_on_push_all_stats_action_handles_401_and_500_and_false_body(self, mw_mock):
+        # 401: exits silently without calling handle_auth_failure (handled in api_client)
+        with (
+            patch.object(menu.auth_manager, "get_token", return_value="tok"),
+            patch.object(menu.auth_manager, "handle_auth_failure") as handle_fail,
+            patch(
+                "api_client.api_client.post_empty",
+                return_value=MagicMock(status_code=401, text=""),
+            ),
+            patch.object(menu, "QueryOp") as qop,
+        ):
+            on_push_all_stats_action()
+        handle_fail.assert_not_called()
+        qop.assert_not_called()
+
+        # 500 or 200 "false": triggers handle_auth_failure and starts no upload
+        for resp in (
+            MagicMock(status_code=500, text="err"),
+            MagicMock(status_code=200, text="false"),
+        ):
+            with (
+                patch.object(menu.auth_manager, "get_token", return_value="tok"),
+                patch.object(menu.auth_manager, "handle_auth_failure") as handle_fail,
+                patch("api_client.api_client.post_empty", return_value=resp),
+                patch.object(menu, "QueryOp") as qop,
+            ):
+                on_push_all_stats_action()
+            handle_fail.assert_called_once_with()
+            qop.assert_not_called()
+
+    @pytest.mark.parametrize("reserved_key", ["settings", "auth"])
+    def test_delete_subscription_refuses_reserved_config_keys(self, reserved_key):
+        with patch.object(menu, "askUser") as ask:
+            assert delete_subscription(reserved_key) is False
+        ask.assert_not_called()
+
+    def test_add_to_table_copies_default_protected_tags(self, mw_mock):
+        config_manager.write_config({"settings": {}})
+        deck_key = "alpha-bravo-charlie"
+        line_edit = MagicMock()
+        line_edit.text.return_value = f"  {deck_key}  "
+        table = MagicMock()
+        table.rowCount.return_value = 0
+        dialog = MagicMock()
+        orig_defaults = list(menu.DEFAULT_PROTECTED_TAGS)
+
+        with (
+            patch.object(menu, "askUser", return_value=True),
+            patch.object(menu.startup_sync, "is_pull_in_progress", return_value=False),
+            patch.object(menu, "QTableWidgetItem", return_value=MagicMock()),
+            patch.object(menu, "subscribe_to_deck"),
+            patch.object(menu, "handle_pull"),
+        ):
+            add_to_table(line_edit, table, dialog)
+
+        stored = config_manager.get_stored_config()
+        assert stored[deck_key]["personal_tags"] == orig_defaults
+        assert stored[deck_key]["personal_tags"] is not menu.DEFAULT_PROTECTED_TAGS
+        stored[deck_key]["personal_tags"].append("CustomTag")
+        assert menu.DEFAULT_PROTECTED_TAGS == orig_defaults

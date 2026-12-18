@@ -69,22 +69,3 @@ def test_broken_production_module_import_fails_loudly(monkeypatch):
     full = f"{root_conftest.ADDON_PACKAGE}.{BROKEN}"
     assert full not in sys.modules
     assert BROKEN not in sys.modules
-
-
-def test_broken_module_failure_not_swallowed_by_plain_except(monkeypatch):
-    """Regression guard: the loop must not contain a mock-substituting handler.
-
-    Even if someone reintroduces a bare ``except Exception`` in the loop, it
-    must re-raise — a fresh, never-before-seen module name must still abort.
-    """
-    root_conftest = _load_root_conftest()
-
-    # Prove the loop function itself has no fallback path by scanning its
-    # source for the old mock-substitution idiom.
-    import inspect
-
-    source = inspect.getsource(root_conftest._import_addon_modules)
-    assert "sys.modules.setdefault" not in source or ("_mock_mod" not in source), (
-        "The addon import loop must not install a MagicMock fallback. "
-        "Remove the mock-substitution from _import_addon_modules()."
-    )

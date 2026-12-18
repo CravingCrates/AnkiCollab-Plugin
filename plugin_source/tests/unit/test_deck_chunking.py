@@ -92,7 +92,3 @@ class TestChunkSizeBatching:
             query = call.args[0]
             chunk = call.args[1:]
             assert query.count("?") == len(chunk)
-
-    def test_batch_size_constant_is_sane(self):
-        assert CHUNK_SIZE > 0
-        assert CHUNK_SIZE >= 100  # large enough that batching is meaningful

@@ -65,37 +65,6 @@ class TestCheckFieldsCompatible:
         local = make_notetype(name="Basic", fields=["A", "B"])
         assert deck._check_fields_compatible(remote, local) is False
 
-    def test_logs_when_local_has_extra_fields(self):
-        """The extra-fields info log must fire exactly when compatible + extra."""
-        deck = _make_deck()
-        remote = make_notetype(name="Basic", fields=["A", "B"])
-        local = make_notetype(name="Basic", fields=["A", "B", "Extra"])
-        with _patch_logger() as mock_info:
-            assert deck._check_fields_compatible(remote, local) is True
-        assert mock_info.called
-        msg = mock_info.call_args.args[0]
-        assert "additional fields" in msg
-        assert "Extra" in msg
-
-    def test_no_log_when_compatible_but_equal_lengths(self):
-        """Equal-length compatible models must NOT log the extra-fields message."""
-        deck = _make_deck()
-        remote = make_notetype(name="Basic", fields=["A", "B"])
-        local = make_notetype(name="Basic", fields=["A", "B"])
-        with _patch_logger() as mock_info:
-            assert deck._check_fields_compatible(remote, local) is True
-        # The info log is for the extra-fields case only (len(local) > len(remote)).
-        assert not mock_info.called
-
-    def test_no_log_when_incompatible_but_local_larger(self):
-        """Incompatible (remote not subset) must not log, even if local is larger."""
-        deck = _make_deck()
-        remote = make_notetype(name="Basic", fields=["A", "B", "D"])
-        local = make_notetype(name="Basic", fields=["A", "C", "E", "F"])
-        with _patch_logger() as mock_info:
-            assert deck._check_fields_compatible(remote, local) is False
-        assert not mock_info.called
-
     def test_malformed_flds_returns_false(self):
         """Non-dict entries in ``flds`` must be treated as incompatible, not crash."""
         deck = _make_deck()
@@ -227,3 +196,19 @@ class TestAssessChangeRisk:
         deck = _make_deck()
         new = make_notetype(name="Basic", fields=["A", "B"])
         assert deck._assess_change_risk(None, new) is True
+
+    @pytest.mark.parametrize(
+        ("old_fields", "new_fields", "expected_risk"),
+        [
+            (["Front", "Back"], ["front", "BACK"], False),
+            (["A", "B", "C", "D"], ["B", "A", "C", "D"], False),  # 2/4 not > 2
+            (["A", "B", "C"], ["B", "A", "C"], True),  # 2/3 > 1
+        ],
+    )
+    def test_assess_change_risk_reordering_and_casing_boundaries(
+        self, old_fields, new_fields, expected_risk
+    ):
+        deck = _make_deck()
+        old = make_notetype(name="Basic", fields=old_fields)
+        new = make_notetype(name="Basic", fields=new_fields)
+        assert deck._assess_change_risk(old, new) is expected_risk

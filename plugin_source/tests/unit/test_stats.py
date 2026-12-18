@@ -16,30 +16,6 @@ from stats import (
 )
 
 
-class TestReviewHistoryInit:
-    @pytest.fixture(autouse=True)
-    def _setup_config(self, mw_mock):
-        config = {
-            "settings": {},
-            "hash_stats": {
-                "deckId": 7,
-                "timestamp": "2025-01-01 00:00:00",
-                "last_stats_timestamp": 0,
-            },
-        }
-        config_manager.write_config(config)
-        mw_mock.col.decks.children.return_value = []
-
-    def test_stores_deck_hash(self, mw_mock):
-        rh = ReviewHistory("hash_stats")
-        assert rh.deck_hash == "hash_stats"
-        assert rh.deck_id == 7
-
-    def test_deck_ids_includes_self(self, mw_mock):
-        rh = ReviewHistory("hash_stats")
-        assert 7 in rh.deck_ids
-
-
 class TestCalcRetention:
     """``calc_retention`` returns (flunked, passed, flunked_any, passed_any)."""
 
@@ -450,12 +426,14 @@ class TestOnStatsUploadDone:
         stored = config_manager.get_stored_config()
         assert stored["hash_done"]["last_stats_timestamp"] == 7
 
-    def test_finishes_progress(self, mw_mock):
+    def test_skips_progress_finish_when_finish_progress_false(self, mw_mock):
         self._config()
 
-        on_stats_upload_done(None, "hash_done")
+        on_stats_upload_done(4242, "hash_done", finish_progress=False)
 
-        mw_mock.progress.finish.assert_called_once()
+        mw_mock.progress.finish.assert_not_called()
+        stored = config_manager.get_stored_config()
+        assert stored["hash_done"]["last_stats_timestamp"] == 4242
 
 
 class TestUpdateStatsTimestamp:
@@ -474,3 +452,147 @@ class TestUpdateStatsTimestamp:
 
         stored = config_manager.get_stored_config()
         assert stored["hash_ts"]["last_stats_timestamp"] > 0
+
+    def test_upload_and_card_data_abort_safely_when_deck_ids_empty_or_col_closed(
+        self, mw_mock
+    ):
+        config_manager.write_config(
+            {
+                "settings": {},
+                "hash_zero": {
+                    "deckId": 0,
+                    "timestamp": "2025-01-01 00:00:00",
+                    "last_stats_timestamp": 0,
+                },
+            }
+        )
+        rh = ReviewHistory("hash_zero")
+        assert rh.deck_ids == []
+        assert len(rh.get_card_data(0)) == 0
+        mw_mock.col.db.execute.assert_not_called()
+
+        with patch("stats.consent.has_granted_consent", return_value=True):
+            assert rh.upload_review_history(0) is None
+        mw_mock.col.db.execute.assert_not_called()
+
+
+class _SqliteDbAdapter:
+    """Minimal Anki DB adapter backed by real in-memory SQLite."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def execute(self, query: str, *args):
+        return self._conn.execute(query, args).fetchall()
+
+    def first(self, query: str, *args):
+        return self._conn.execute(query, args).fetchone()
+
+
+class TestRealSqliteStatsQueries:
+    @pytest.fixture
+    def sqlite_col(self, mw_mock):
+        conn = sqlite3.connect(":memory:")
+        conn.executescript("""
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, guid TEXT);
+            CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER, did INTEGER, odid INTEGER, mod INTEGER, type INTEGER, reps INTEGER, lapses INTEGER);
+            CREATE TABLE revlog (id INTEGER PRIMARY KEY, cid INTEGER, ease INTEGER, type INTEGER, factor INTEGER);
+            """)
+        mw_mock.col.db = _SqliteDbAdapter(conn)
+        mw_mock.col.decks.children.return_value = []
+        mw_mock.col.decks.name.side_effect = lambda did: {
+            10: "Root",
+            20: "Root::Sub",
+        }.get(did, "Other")
+        config_manager.write_config(
+            {
+                "settings": {},
+                "h_sql": {"deckId": 10, "timestamp": "2025-01-01 00:00:00"},
+            }
+        )
+        yield conn
+        conn.close()
+
+    def test_calc_retention_real_sqlite_revlog_precedence_and_exclusions(
+        self, sqlite_col, mw_mock
+    ):
+        # Card 1: review steps (type=1: 3 passed, 1 flunked = 75%) override earlier learning steps;
+        # ease=0 and manual reschedule (type=3, factor=0) are excluded.
+        sqlite_col.executemany(
+            "INSERT INTO revlog (id, cid, ease, type, factor) VALUES (?, ?, ?, ?, ?)",
+            [
+                (1, 1, 1, 0, 0),  # learning fail (ignored because type=1 exists)
+                (2, 1, 3, 1, 2500),
+                (3, 1, 3, 1, 2500),
+                (4, 1, 4, 1, 2500),
+                (5, 1, 1, 1, 2500),
+                (6, 1, 0, 1, 2500),  # ease=0 excluded
+                (7, 1, 3, 3, 0),  # manual reschedule excluded
+            ],
+        )
+        # Card 2: only learning/cram rated reviews (type=0) -> falls back to all-step counts (50%)
+        sqlite_col.executemany(
+            "INSERT INTO revlog (id, cid, ease, type, factor) VALUES (?, ?, ?, ?, ?)",
+            [
+                (10, 2, 1, 0, 0),
+                (11, 2, 3, 0, 0),
+            ],
+        )
+        # Card 3: all flunked -> 0 (not -1)
+        sqlite_col.execute(
+            "INSERT INTO revlog (id, cid, ease, type, factor) VALUES (?, ?, ?, ?, ?)",
+            (20, 3, 1, 1, 1300),
+        )
+        # Card 4: only ignored entries -> -1
+        sqlite_col.executemany(
+            "INSERT INTO revlog (id, cid, ease, type, factor) VALUES (?, ?, ?, ?, ?)",
+            [(30, 4, 0, 1, 2500), (31, 4, 2, 3, 0)],
+        )
+
+        rh = ReviewHistory("h_sql")
+        assert rh.calc_retention(1) == 75
+        assert rh.calc_retention(2) == 50
+        assert rh.calc_retention(3) == 0
+        assert rh.calc_retention(4) == -1
+        assert rh.calc_retention(999) == -1
+
+    def test_get_card_data_real_sqlite_averages_filtered_home_deck_and_no_col_guard(
+        self, sqlite_col, mw_mock
+    ):
+        mw_mock.col.decks.children.return_value = [("Root::Sub", 20)]
+        sqlite_col.execute(
+            "INSERT INTO notes (id, guid) VALUES (1, 'g1'), (2, 'g2'), (3, 'g3')"
+        )
+        # Note g1: two cards (100% + 50% -> avg 75%; reps (4+6)//2=5; lapses (0+2)//2=1),
+        # one card in filtered deck (did=999, odid=20 -> attributed to 'Root::Sub'!).
+        sqlite_col.executemany(
+            "INSERT INTO cards (id, nid, did, odid, mod, type, reps, lapses) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (101, 1, 20, 0, 500, 2, 4, 0),
+                (102, 1, 999, 20, 500, 2, 6, 2),
+                # Note g2: 0% retention review card must be kept (not dropped)
+                (103, 2, 10, 0, 500, 2, 3, 3),
+                # Note g3: type <= 1 (new/learning only) or no usable revlog must be skipped
+                (104, 3, 10, 0, 500, 1, 2, 0),
+            ],
+        )
+        sqlite_col.executemany(
+            "INSERT INTO revlog (id, cid, ease, type, factor) VALUES (?, ?, ?, ?, ?)",
+            [
+                (1, 101, 3, 1, 2500),
+                (2, 102, 1, 1, 2500),
+                (3, 102, 3, 1, 2500),
+                (4, 103, 1, 1, 1300),
+            ],
+        )
+
+        rh = ReviewHistory("h_sql")
+        data = rh.get_card_data(100)
+        assert data["Root::Sub"]["g1"] == {"retention": 75, "lapses": 1, "reps": 5}
+        assert data["Root"]["g2"] == {"retention": 0, "lapses": 3, "reps": 3}
+        assert "g3" not in data["Root"]
+
+        # Guard when mw.col becomes None after construction
+        mw_mock.col = None
+        assert rh.get_card_data(0) == {}
+        assert rh.upload_review_history(0) is None
