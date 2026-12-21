@@ -16,7 +16,7 @@ Profiles are recognized by their name. If you rename a profile in Anki, AnkiColl
 <details close>
 <summary><b>Is AnkiCollab going to affect my card scheduling or review data?</b></summary>
 No. AnkiCollab should not affect card scheduling. If you opt in, AnkiCollab will read your review data and provide the maintainers with statistics to help them improve the deck.
-  If you feel like AnkiCollab changed the review history, please revert to a [backup](https://docs.ankiweb.net/manual/backups). AnkiCollab creates a backup of your collection before it installs an update. If you are unsure whether your backup was successful and you need assistance, please reach out to us on [Discord](https://discord.com/invite/9x4DRxzqwM) and we will try our best to help you.
+  If you feel like AnkiCollab changed the review history, please revert to a <a href="https://docs.ankiweb.net/manual/backups">backup</a>. AnkiCollab creates a backup of your collection before it installs an update. If you are unsure whether your backup was successful and you need assistance, please reach out to us on <a href="https://discord.com/invite/9x4DRxzqwM">Discord</a> and we will try our best to help you.
 </details>
 
 <details close>
@@ -116,9 +116,17 @@ The AnkiCollab buttons in the editor show whether a note is already part of the 
 
 - `AC: Suggest changes`: The note is on AnkiCollab, and you can suggest your edits.
 - `AC: Suggest new note`: The note is not on AnkiCollab yet. Clicking the button suggests it as a new note.
-- If the button is greyed out, the note was deleted from the deck on AnkiCollab.
+- If the buttons are greyed out, the note was deleted from the deck on AnkiCollab, or it isn't in a deck you are subscribed to (for example a copy in a personal deck). Hover over the button to see which one applies.
 
 The `Open` button next to it opens the note on the website. It is only available for notes that are on AnkiCollab.
+</details>
+<details close>
+<summary><b>How can I see which of my notes are on AnkiCollab?</b></summary>
+In the browser, right-click the column headers and add the <b>AnkiCollab</b> column. It shows <code>Yes</code>, <code>No</code>, <code>Deleted</code> or <code>Unknown</code> for every note, based on your last update. Notes outside your subscribed decks show <code>No</code>.<br><br>
+
+You can also search for these notes with `ankicollab:yes`, `ankicollab:no`, `ankicollab:deleted` and `ankicollab:unknown`, and combine them with other search terms, e.g. `deck:Geography ankicollab:no` to find notes you haven't suggested yet.
+
+To see the status while you study, go to `AnkiCollab → Settings`, check `Show whether a card is on AnkiCollab during review` and press `Save Settings`. A small label at the top of the card then shows whether it is on AnkiCollab, not on AnkiCollab or deleted from AnkiCollab.
 </details>
 <details close>
 <summary><b>How do I find out what happened to my suggestions?</b></summary>
@@ -212,7 +220,8 @@ Subscribers then receive the new file and the updated notetype (which now import
 <details close>
 <summary><b>How do I auto-approve my own changes?</b></summary>
 When you suggest a change or a new note, tick <b>Approve automatically (maintainers only)</b> in the dialog and it skips review. This applies to that suggestion only, so you can auto-approve small fixes and still send bigger changes through review.<br><br>
-To have the box ticked by default for a deck, go to <code>AnkiCollab → Settings</code> and tick the deck under <b>Auto-approve changes (maintainers only)</b>. You can still untick it in the dialog for any one suggestion.<br><br>
+To have the box ticked by default for a deck, go to <code>AnkiCollab → Manage Subscriptions</code>, click the <code>···</code> button next to the deck, choose <code>Configure</code> and check <b>Auto-approve changes by default (maintainers only)</b>. You can still untick it in the dialog for any one suggestion.<br><br>
+The dialog still asks for the type of change and lets you add details, only the review on the website is skipped.<br><br>
 This only works on decks you maintain. On any other deck the box has no effect, and your suggestion goes to the deck's maintainers for review as usual.
 </details>
 
@@ -261,5 +270,5 @@ Yes, the account hosting the deck can connect Discord channels:
 You can add up to 5 webhooks per deck. Use **Send test** to check whether a webhook works.
 </details>
 
-If you have a question that hasn't been answered in this FAQ, please reach out to us on [Discord](https://discord.com/invite/9x4DRxzqwM) and we will try our best to help you :)
+If you have a question that hasn't been answered in this FAQ, please reach out to us on <a href="https://discord.com/invite/9x4DRxzqwM">Discord</a> and we will try our best to help you :)
 

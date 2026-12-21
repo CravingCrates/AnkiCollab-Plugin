@@ -142,7 +142,7 @@ Let's say you subscribed to a Flower Identification deck, but they're missing th
 
 ![Blue arrow pointing to the Suggest on AnkiCollab buttom at the bottom of the Add window.](https://i.imgur.com/HvJM2Fn.png)
 
-Now you just need to wait for the maintainer to approve your card!
+After you click `Add`, the `Suggest Changes` window opens with *New card* selected, and you can add further details before submitting. Now you just need to wait for the maintainer to approve your card!
 
 If you already added the card without checking the box, open it in the editor and click `AC: Suggest new note`.
 
@@ -154,7 +154,7 @@ You can also click the `Open` button next to the suggest button in the editor to
 
 ## Downloading Updates
 
-To download any changes or new content for your subscribed deck, you can manually update the decks at any time or automatically update decks on startup.
+To download any changes or new content for your subscribed deck, you can manually update the decks at any time. By default, AnkiCollab also checks for updates automatically.
 
 ### Update Decks Manually
 
@@ -173,11 +173,17 @@ This will retrieve any available updates for your subscription.
 
 ### Update Decks Automatically
 
-On the toolbar, click `AnkiCollab → Settings`, check `Update Decks on startup` and press `Save Settings`.
+For new users, `Update Decks on startup` is turned on by default. If you used AnkiCollab before, your previous choice is kept.
+
+When you start Anki, AnkiCollab checks for updates in the background. If you use AnkiWeb, the check waits until Anki has finished syncing, and while Anki stays open, it runs again after an AnkiWeb sync once 24 hours have passed.
+
+- Updates without a changelog are installed in the background.
+- If a changelog is available, it is shown to you as with a manual update.
+- If Anki is busy or the update changes a notetype and would require a full AnkiWeb sync, you will only see a short hint to use `AnkiCollab → Update Decks` when you're ready.
+
+If you don't want automatic updates, click `AnkiCollab → Settings`, uncheck `Update Decks on startup` and press `Save Settings`. To turn them on again, check the box.
 
 <img src="https://i.imgur.com/4vr1YO0.png" alt="A cursor hovering over the Update Decks on startup button on the AnkiCollab toolbar tab in Anki" width="500">
-
-When you startup Anki, AnkiCollab will automatically check for updates and prompt you to install any available updates.
 
 ## Customizing your Subscription
 
@@ -187,6 +193,7 @@ Under `AnkiCollab → Settings`, you can adjust how updates are handled for all 
 - **Do not move Cards automatically**: Cards stay in their current deck, even if the maintainer moves them to another subdeck.
 - **Keep empty subdecks**: Empty subdecks are not deleted after an update.
 - **Remember 'Suggest on AnkiCollab' state between sessions**: The checkbox in the Add window keeps its last state after a restart.
+- **Show whether a card is on AnkiCollab during review**: A small label at the top of the card shows whether it is on AnkiCollab. In the browser, you can also add the **AnkiCollab** column, see the [FAQ](faq.md#subscriber).
 - **Keyboard Shortcuts**: Set your own shortcuts for updating decks and suggesting multiple notes.
 
 To change the settings of a single deck, click `AnkiCollab → Manage Subscriptions`, click the `···` button next to the deck and choose `Configure`. There, you can choose the local deck, a separate deck for new notes, and whether you want to share your review data.

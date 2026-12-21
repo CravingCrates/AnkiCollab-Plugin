@@ -150,17 +150,11 @@ Removal requests disregard the Auto Approve Changes feature, they always require
 
 ## Auto Approve Changes
 
-For convenience, you can let the system auto approve changes you (or other maintainers) make. Whenever you suggest a change or a new note, tick "Approve automatically (maintainers only)" in the dialog. This applies to that suggestion only.
+For convenience, you can let the system auto approve changes you (or other maintainers) make. Whenever you suggest a change or a new note, tick `Approve automatically (maintainers only)` in the dialog. This applies to that suggestion only, so you can auto-approve small fixes and still send bigger changes through review.
 
-Once you're logged in, click `AnkiCollab → Settings`. You can also open the same window by clicking `AnkiCollab → Manage Subscriptions` and then `Global Settings`:
+To have the box ticked by default for a deck, click `AnkiCollab → Manage Subscriptions`, click the `···` button next to the deck and choose `Configure`. Under **Suggestions**, check `Auto-approve changes by default (maintainers only)` and press `Save Changes`. You can still untick the box in the dialog for any one suggestion.
 
-![Manage Subscriptions - Arrow on Global Settings](https://i.imgur.com/Q8tYvQP.png)
-
-Check the `Auto-approve changes (maintainer only)` option and press `Save Settings`.
-
-![Auto Approve Checkbox - Blue Arrow](https://i.imgur.com/oshaYaB.png)
-
-Your changes are then published immediately, without a review on the website and without asking you for the type of change. On decks you don't maintain, your suggestions still need to be reviewed, but you won't be asked for the type of change either. Turn the option off if you want to add an explanation to them.
+The dialog itself still appears, so you choose the type of change and can add details as usual. Only the review on the website is skipped, and only on decks you maintain. On any other deck, the box has no effect and your suggestion goes to the deck's maintainers for review.
 
 As mentioned above, Card deletion requests are always required to be reviewed on the Website.
 
